@@ -21,6 +21,7 @@ class FlickLanBridge(private val context: Context) {
     private val pairingClient = FlickPairingClient(context)
     private val discoveryClient = FlickDiscoveryClient(context)
     private val controlClient = FlickControlClient(context, pairingClient, discoveryClient)
+    private val fileUploader = FlickFileUploader(context, pairingClient, discoveryClient, controlClient)
 
     fun getLocalIdentity(): LocalDeviceIdentity = pairingClient.getOrCreateIdentity()
 
@@ -65,6 +66,13 @@ class FlickLanBridge(private val context: Context) {
         }
         return controlClient.sendClipboardText(text)
     }
+
+    fun sendTextImmediate(text: String): String = controlClient.sendClipboardTextImmediate(text)
+
+    fun sendImageImmediate(bytes: ByteArray, mimeType: String, fileName: String): String =
+        controlClient.sendClipboardImageImmediate(bytes, mimeType, fileName)
+
+    fun getFileUploader(): FlickFileUploader = fileUploader
 
     fun isSensitiveClip(description: ClipDescription?): Boolean {
         if (description == null) return false

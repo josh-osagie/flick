@@ -2,27 +2,38 @@ package dev.joshosagie.flick.native
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.util.Base64
+import android.widget.Toast
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HostnameVerifier
 
 data class SessionStatus(
@@ -49,6 +60,7 @@ class FlickControlClient(
 ) {
     companion object {
         private const val PROTOCOL_VERSION = 1
+        const val MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024 // 2 MB
         private const val ECHO_TTL_MS = 3_000L
         private const val INITIAL_PING_DELAY_MS = 250L
         private const val PING_INTERVAL_MS = 15_000L
@@ -56,10 +68,12 @@ class FlickControlClient(
         private const val DISCOVERY_CONNECT_TIMEOUT_MS = 5_000L
         private val BACKOFF_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
 
-        fun sha256Hex(text: String): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        fun sha256Hex(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
             return digest.joinToString(separator = "") { b -> "%02x".format(b) }
         }
+
+        fun sha256Hex(text: String): String = sha256Hex(text.toByteArray(Charsets.UTF_8))
     }
 
     private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -67,6 +81,10 @@ class FlickControlClient(
     private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "flick-control-lane").apply { isDaemon = true }
     }
+    private val downloadExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "flick-file-downloader").apply { isDaemon = true }
+    }
+    private val fileDownloader = FlickFileDownloader(context, pairingClient)
 
     private val echoGuard = EchoGuard(ECHO_TTL_MS)
     private val pingSeq = AtomicLong(1L)
@@ -207,6 +225,209 @@ class FlickControlClient(
             peerName = activePeerName ?: peer?.deviceName,
             lastError = if (connected) null else lastError,
         )
+    }
+
+    fun getActiveEndpoint(): Pair<String, Int>? {
+        val host = activeHost?.takeIf { it.isNotBlank() } ?: return null
+        val port = activePort?.takeIf { it in 1..65535 } ?: return null
+        return if (connected) host to port else null
+    }
+
+    /**
+     * Explicit user-initiated text send (e.g. Android `ACTION_PROCESS_TEXT` or Share Sheet).
+     * Reuses the open Control Lane WebSocket when connected, or opens a fast one-shot mTLS
+     * connection if the app was cold-started in the background.
+     *
+     * Returns the paired desktop's display name on success.
+     */
+    fun sendClipboardTextImmediate(text: String, timeoutMs: Long = 5_000L): String {
+        if (text.isEmpty()) {
+            throw IllegalArgumentException("Text is empty")
+        }
+
+        val peer = pairingClient.getPinnedPeer()
+            ?: throw IllegalStateException("No paired PC — open Flick to pair")
+
+        val identity = pairingClient.getOrCreateIdentity()
+        val hash = sha256Hex(text)
+        val frame = JSONObject().apply {
+            put("type", "clip_text")
+            put("id", UUID.randomUUID().toString())
+            put("originDeviceId", identity.deviceId)
+            put("text", text)
+            put("sha256", hash)
+            put("timestampMs", System.currentTimeMillis())
+        }.toString()
+
+        return sendControlFrameImmediate(peer, identity, frame, timeoutMs)
+    }
+
+    /**
+     * Explicit user-initiated inline image send (<= 2 MB) over the mTLS Control Lane.
+     * Reuses the open Control Lane WebSocket when connected, or opens a fast one-shot mTLS
+     * connection if the app was cold-started via Android's Share Sheet.
+     *
+     * Returns the paired desktop's display name on success.
+     */
+    fun sendClipboardImageImmediate(
+        bytes: ByteArray,
+        mimeType: String,
+        fileName: String,
+        timeoutMs: Long = 8_000L,
+    ): String {
+        if (bytes.isEmpty()) {
+            throw IllegalArgumentException("Image is empty")
+        }
+        if (bytes.size > MAX_INLINE_IMAGE_BYTES) {
+            throw IllegalArgumentException("Image exceeds 2 MB inline threshold")
+        }
+
+        val peer = pairingClient.getPinnedPeer()
+            ?: throw IllegalStateException("No paired PC — open Flick to pair")
+        val identity = pairingClient.getOrCreateIdentity()
+        val hash = sha256Hex(bytes)
+        val normalizedMime = mimeType.ifBlank { "image/png" }
+        val normalizedName = fileName.ifBlank { "screenshot-${System.currentTimeMillis()}.png" }
+        val frame = JSONObject().apply {
+            put("type", "clip_image")
+            put("id", UUID.randomUUID().toString())
+            put("originDeviceId", identity.deviceId)
+            put("mimeType", normalizedMime)
+            put("fileName", normalizedName)
+            put("dataBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            put("sizeBytes", bytes.size)
+            put("sha256", hash)
+            put("timestampMs", System.currentTimeMillis())
+        }.toString()
+
+        return sendControlFrameImmediate(peer, identity, frame, timeoutMs)
+    }
+
+    private fun sendControlFrameImmediate(
+        peer: PinnedPeer,
+        identity: LocalDeviceIdentity,
+        frame: String,
+        timeoutMs: Long,
+    ): String {
+        val peerName = activePeerName ?: peer.deviceName
+
+        // Fast path: reuse live Control Lane socket if already connected.
+        val existingSocket = activeSocket
+        if (connected && existingSocket != null && existingSocket.send(frame)) {
+            return peerName
+        }
+
+        // Cold-start / disconnected path: one-shot mTLS WebSocket send.
+        val (sslContext, trustManager) = pairingClient.buildMtlsSslContext(peer)
+        val cachedIp = peer.lastKnownIp?.trim()?.takeIf { it.isNotEmpty() }
+        val candidates = mutableListOf<DiscoveredEndpoint>()
+        if (cachedIp != null) {
+            candidates.add(
+                DiscoveredEndpoint(
+                    host = cachedIp,
+                    port = peer.lastKnownPort ?: FlickDiscoveryClient.DEFAULT_LAN_PORT,
+                    deviceName = peer.deviceName,
+                    source = "cached",
+                ),
+            )
+        }
+
+        var lastFailure: Throwable? = null
+        for (candidate in candidates) {
+            try {
+                sendOneShotWebSocketFrame(candidate, sslContext, trustManager, identity, frame, minOf(timeoutMs, 3_500L))
+                pairingClient.updatePinnedPeerEndpoint(candidate.host, candidate.port)
+                return candidate.deviceName ?: peer.deviceName
+            } catch (e: Exception) {
+                lastFailure = e
+            }
+        }
+
+        val discovered = discoveryClient.discoverPeer(peer, timeoutMs = 2_500L)
+            ?: throw IllegalStateException(lastFailure?.message ?: "PC not reachable on Wi-Fi")
+
+        sendOneShotWebSocketFrame(discovered, sslContext, trustManager, identity, frame, timeoutMs)
+        pairingClient.updatePinnedPeerEndpoint(discovered.host, discovered.port)
+        return discovered.deviceName ?: peer.deviceName
+    }
+
+    private fun sendOneShotWebSocketFrame(
+        endpoint: DiscoveredEndpoint,
+        sslContext: javax.net.ssl.SSLContext,
+        trustManager: javax.net.ssl.X509TrustManager,
+        identity: LocalDeviceIdentity,
+        clipFrameJson: String,
+        timeoutMs: Long,
+    ) {
+        val client = OkHttpClient.Builder()
+            .sslSocketFactory(sslContext.socketFactory, trustManager)
+            .hostnameVerifier(HostnameVerifier { _, _ -> true })
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+
+        val latch = CountDownLatch(1)
+        val errorRef = AtomicReference<Throwable?>(null)
+        val sent = AtomicBoolean(false)
+
+        val request = Request.Builder()
+            .url("wss://${endpoint.host}:${endpoint.port}/ws")
+            .build()
+
+        val ws = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                try {
+                    val hello = JSONObject().apply {
+                        put("type", "hello")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        put("deviceId", identity.deviceId)
+                        put("deviceName", identity.deviceName)
+                        put("platform", "android")
+                    }.toString()
+                    webSocket.send(hello)
+                    val ok = webSocket.send(clipFrameJson)
+                    if (!ok) {
+                        errorRef.set(IllegalStateException("Failed to enqueue frame"))
+                    } else {
+                        sent.set(true)
+                    }
+                    webSocket.close(1000, "done")
+                } catch (e: Exception) {
+                    errorRef.set(e)
+                    webSocket.cancel()
+                } finally {
+                    latch.countDown()
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!sent.get()) {
+                    val msg = if (response != null) "HTTP ${response.code}" else (t.message ?: t.javaClass.simpleName)
+                    errorRef.compareAndSet(null, IllegalStateException(msg, t))
+                }
+                latch.countDown()
+            }
+        })
+
+        try {
+            val completed = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!completed && !sent.get()) {
+                ws.cancel()
+                throw IllegalStateException("Timed out connecting to PC")
+            }
+            errorRef.get()?.let { throw it }
+            if (!sent.get()) {
+                throw IllegalStateException("Failed to deliver text to PC")
+            }
+        } finally {
+            try {
+                // Brief grace so the WebSocket close frame flushes cleanly.
+                client.dispatcher.executorService.shutdown()
+                client.connectionPool.evictAll()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     /**
@@ -489,6 +710,175 @@ class FlickControlClient(
                     }
                 }
             }
+
+            "clip_image", "clip_image_inline" -> {
+                if (paused) return
+                handleIncomingClipImage(obj)
+            }
+
+            "file_offer" -> {
+                if (paused) return
+                handleIncomingFileOffer(webSocket, obj)
+            }
+        }
+    }
+
+    private fun handleIncomingFileOffer(webSocket: WebSocket, obj: JSONObject) {
+        val id = obj.optString("id", "").trim()
+        val fileName = obj.optString("fileName", "").trim()
+        if (id.isEmpty() || fileName.isEmpty()) return
+
+        val offer = FileOffer(
+            id = id,
+            fileName = fileName,
+            mimeType = obj.optString("mimeType", "application/octet-stream").ifBlank { "application/octet-stream" },
+            sizeBytes = obj.optLong("sizeBytes", 0L),
+            sha256 = obj.optString("sha256", "").trim(),
+            autoCopyToClipboard = obj.optBoolean("autoCopyToClipboard", false),
+        )
+
+        val peer = pairingClient.getPinnedPeer() ?: return
+        val host = activeHost?.takeIf { it.isNotBlank() }
+            ?: peer.lastKnownIp?.takeIf { it.isNotBlank() }
+            ?: return
+        val port = activePort?.takeIf { it in 1..65535 }
+            ?: peer.lastKnownPort?.takeIf { it in 1..65535 }
+            ?: FlickDiscoveryClient.DEFAULT_LAN_PORT
+
+        downloadExecutor.execute {
+            try {
+                val result = fileDownloader.downloadFile(offer, host, port, peer)
+
+                var copiedToClipboard = false
+                if (offer.autoCopyToClipboard && result.mimeType.startsWith("image/", ignoreCase = true)) {
+                    if (offer.sha256.isNotEmpty()) {
+                        echoGuard.markReceived(offer.sha256)
+                    }
+                    copiedToClipboard = true
+                    mainHandler.post {
+                        try {
+                            val clip = ClipData.newUri(context.contentResolver, "Flick Image", result.savedUri)
+                            clipboard.setPrimaryClip(clip)
+                        } catch (_: Exception) {
+                            // Ignore OS clipboard write errors in restricted states.
+                        }
+                    }
+                }
+
+                val completeFrame = JSONObject().apply {
+                    put("type", "transfer_complete")
+                    put("id", result.id)
+                    put("savedPath", result.savedPath)
+                    put("copiedToClipboard", copiedToClipboard)
+                    put("elapsedMs", result.elapsedMs)
+                    put("sha256Verified", result.sha256Verified)
+                }.toString()
+                (activeSocket ?: webSocket).send(completeFrame)
+            } catch (e: Exception) {
+                val failedFrame = JSONObject().apply {
+                    put("type", "transfer_failed")
+                    put("id", offer.id)
+                    put("reason", e.message ?: e.javaClass.simpleName)
+                }.toString()
+                try {
+                    (activeSocket ?: webSocket).send(failedFrame)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingClipImage(obj: JSONObject) {
+        val rawB64 = obj.optString("dataBase64", "").ifEmpty { obj.optString("base64", "") }
+        if (rawB64.isEmpty()) return
+
+        val bytes = try {
+            Base64.decode(rawB64, Base64.DEFAULT)
+        } catch (_: Exception) {
+            return
+        }
+        if (bytes.isEmpty() || bytes.size > MAX_INLINE_IMAGE_BYTES) return
+
+        val actualHash = sha256Hex(bytes)
+        val expectedHash = obj.optString("sha256", "").trim()
+        if (expectedHash.isNotEmpty() && !expectedHash.equals(actualHash, ignoreCase = true)) {
+            return
+        }
+
+        // Mark before saving/copying to prevent any echo loop.
+        echoGuard.markReceived(actualHash)
+
+        val mimeType = obj.optString("mimeType", "image/png").ifBlank { "image/png" }
+        val ext = when (mimeType.lowercase()) {
+            "image/jpeg", "image/jpg" -> ".jpg"
+            "image/webp" -> ".webp"
+            else -> ".png"
+        }
+        val rawFileName = obj.optString("fileName", "").trim()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .ifBlank { "flick-screenshot-${System.currentTimeMillis()}$ext" }
+        val fileName = if (rawFileName.contains('.')) rawFileName else "$rawFileName$ext"
+
+        val savedUri = saveReceivedImageToGallery(bytes, fileName, mimeType) ?: return
+        mainHandler.post {
+            try {
+                val clip = ClipData.newUri(context.contentResolver, "Flick Screenshot", savedUri)
+                clipboard.setPrimaryClip(clip)
+            } catch (_: Exception) {
+                // Ignore OS clipboard write errors in restricted states.
+            }
+            try {
+                Toast.makeText(context, "Flick: Screenshot saved & copied", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun saveReceivedImageToGallery(bytes: ByteArray, fileName: String, mimeType: String): Uri? {
+        return try {
+            val resolver = context.contentResolver
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Flick")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } ?: throw IllegalStateException("Failed to open MediaStore OutputStream")
+                    val ready = ContentValues().apply {
+                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, ready, null, null)
+                    uri
+                } catch (e: Exception) {
+                    resolver.delete(uri, null, null)
+                    null
+                }
+            } else {
+                val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                val flickDir = File(picturesDir, "Flick").apply { mkdirs() }
+                val targetFile = File(flickDir, fileName)
+                FileOutputStream(targetFile).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DATA, targetFile.absolutePath)
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                }
+                resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: Uri.fromFile(targetFile)
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

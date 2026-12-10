@@ -1,5 +1,6 @@
 package dev.joshosagie.flick.module
 
+import dev.joshosagie.flick.native.FlickBridgeHolder
 import dev.joshosagie.flick.native.FlickLanBridge
 import dev.joshosagie.flick.native.PairingException
 import expo.modules.kotlin.exception.CodedException
@@ -15,9 +16,7 @@ class FlickNativeModule : Module() {
         bridgeInstance?.let { return it }
         val context = appContext.reactContext
             ?: throw CodedException("ERR_CONTEXT_UNAVAILABLE", "Android application context is not ready", null)
-        return synchronized(this) {
-            bridgeInstance ?: FlickLanBridge(context.applicationContext).also { bridgeInstance = it }
-        }
+        return FlickBridgeHolder.get(context.applicationContext).also { bridgeInstance = it }
     }
 
     override fun definition() = ModuleDefinition {

@@ -6,6 +6,7 @@ import {
   getDesktopSnapshot,
   sendClipboardText,
   setSyncPaused,
+  subscribeDesktopSnapshots,
   type ActiveTransfer,
   type DesktopSnapshot,
 } from "./lib/bridge";
@@ -27,18 +28,7 @@ export function App() {
   const [activeTransfer, setActiveTransfer] = useState<ActiveTransfer | null>(null);
   const [latestPillEvent, setLatestPillEvent] = useState<TransferHistoryItem | null>(null);
   const pillTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    void getDesktopSnapshot().then(setSnapshot);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (pillTimerRef.current !== null) {
-        window.clearTimeout(pillTimerRef.current);
-      }
-    };
-  }, []);
+  const lastTopHistoryIdRef = useRef<string | null>(null);
 
   const flashPill = useCallback((item: TransferHistoryItem) => {
     setLatestPillEvent(item);
@@ -48,6 +38,30 @@ export function App() {
     pillTimerRef.current = window.setTimeout(() => {
       setLatestPillEvent(null);
     }, 3200);
+  }, []);
+
+  useEffect(() => {
+    void getDesktopSnapshot().then((initial) => {
+      lastTopHistoryIdRef.current = initial.history[0]?.id ?? null;
+      setSnapshot(initial);
+    });
+
+    return subscribeDesktopSnapshots((next) => {
+      const nextTop = next.history[0];
+      if (nextTop && lastTopHistoryIdRef.current !== null && nextTop.id !== lastTopHistoryIdRef.current) {
+        flashPill(nextTop);
+      }
+      lastTopHistoryIdRef.current = nextTop?.id ?? null;
+      setSnapshot(next);
+    });
+  }, [flashPill]);
+
+  useEffect(() => {
+    return () => {
+      if (pillTimerRef.current !== null) {
+        window.clearTimeout(pillTimerRef.current);
+      }
+    };
   }, []);
 
   const handleTogglePause = async () => {
@@ -62,7 +76,12 @@ export function App() {
     if (!trimmed || !snapshot) return;
     setDraftText("");
     const item = await sendClipboardText(trimmed);
-    setSnapshot((prev) => (prev ? { ...prev, history: [item, ...prev.history] } : prev));
+    lastTopHistoryIdRef.current = item.id;
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      if (prev.history.some((h) => h.id === item.id)) return prev;
+      return { ...prev, history: [item, ...prev.history] };
+    });
     flashPill(item);
   };
 

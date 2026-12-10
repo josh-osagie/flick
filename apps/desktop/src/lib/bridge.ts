@@ -114,6 +114,30 @@ export async function getDesktopSnapshot(): Promise<DesktopSnapshot> {
   };
 }
 
+export function subscribeDesktopSnapshots(
+  onSnapshot: (snapshot: DesktopSnapshot) => void,
+): () => void {
+  if (typeof EventSource === "undefined") {
+    return () => {};
+  }
+
+  const source = new EventSource(`${FLICKD_API_BASE}/events`);
+  const handleSnapshot = (event: MessageEvent<string>) => {
+    try {
+      const parsed = JSON.parse(event.data) as DesktopSnapshot;
+      onSnapshot(parsed);
+    } catch {
+      // Ignore malformed SSE frames.
+    }
+  };
+
+  source.addEventListener("snapshot", handleSnapshot as EventListener);
+  return () => {
+    source.removeEventListener("snapshot", handleSnapshot as EventListener);
+    source.close();
+  };
+}
+
 export async function getPairingQrPayload(): Promise<QrPairingPayload> {
   const live = await fetchBackend<QrPairingPayload>("/pairing-qr", { method: "POST" });
   if (live) {

@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -24,6 +24,7 @@ import (
 
 	"flick/backend/internal/clipboard"
 	"flick/backend/internal/crypto"
+	"flick/backend/internal/logging"
 	"flick/backend/internal/protocol"
 )
 
@@ -46,6 +47,7 @@ type AppState struct {
 	MaxUploadBytes  int64
 	Clipboard       clipboard.Engine
 	RevealFile      func(path string) error
+	Logger          *slog.Logger
 
 	mu          sync.RWMutex
 	uploadMu    sync.Mutex
@@ -58,6 +60,9 @@ type AppState struct {
 
 	subMu       sync.Mutex
 	subscribers map[chan string]struct{}
+
+	uiSubMu       sync.Mutex
+	uiSubscribers map[chan []byte]struct{}
 }
 
 func DefaultSaveDir() string {
@@ -100,10 +105,12 @@ func NewAppState(lanIP string, lanPort int, configDir, saveDir string) (*AppStat
 		MaxUploadBytes:  protocol.MaxFileBytes,
 		Clipboard:       clipboard.New(),
 		RevealFile:      defaultRevealFile,
+		Logger:          slog.Default(),
 		pairedPeer:      trustStore.PrimaryPeer(),
 		history:         make([]protocol.TransferHistoryItem, 0),
 		echoGuard:       protocol.NewEchoGuard(protocol.EchoSuppressionTTL),
 		subscribers:     make(map[chan string]struct{}),
+		uiSubscribers:   make(map[chan []byte]struct{}),
 	}, nil
 }
 
@@ -176,8 +183,17 @@ func (s *AppState) Snapshot() protocol.DesktopSnapshot {
 	}
 }
 
+func (s *AppState) logger(component string) *slog.Logger {
+	base := s.Logger
+	if base == nil {
+		base = slog.Default()
+	}
+	return base.With("component", component)
+}
+
 func (s *AppState) CreatePairingQR() protocol.QrPairingPayload {
 	issued := s.PairingTokens.IssueToken(protocol.NowMs(), protocol.PairingTokenTTLMs)
+	s.logger("pairing").Info("pairing QR issued", "expires_in_ms", protocol.PairingTokenTTLMs)
 	return protocol.QrPairingPayload{
 		V:               protocol.ProtocolVersion,
 		IP:              s.LANIP,
@@ -191,10 +207,62 @@ func (s *AppState) CreatePairingQR() protocol.QrPairingPayload {
 	}
 }
 
+func (s *AppState) subscribeUI() chan []byte {
+	ch := make(chan []byte, 8)
+	s.uiSubMu.Lock()
+	if s.uiSubscribers == nil {
+		s.uiSubscribers = make(map[chan []byte]struct{})
+	}
+	s.uiSubscribers[ch] = struct{}{}
+	s.uiSubMu.Unlock()
+	return ch
+}
+
+func (s *AppState) unsubscribeUI(ch chan []byte) {
+	s.uiSubMu.Lock()
+	delete(s.uiSubscribers, ch)
+	s.uiSubMu.Unlock()
+}
+
+// notifyUI pushes the latest DesktopSnapshot to all connected SSE UI clients.
+func (s *AppState) notifyUI() {
+	s.uiSubMu.Lock()
+	count := len(s.uiSubscribers)
+	s.uiSubMu.Unlock()
+	if count == 0 {
+		return
+	}
+
+	raw, err := json.Marshal(s.Snapshot())
+	if err != nil {
+		return
+	}
+
+	s.uiSubMu.Lock()
+	for ch := range s.uiSubscribers {
+		select {
+		case ch <- raw:
+		default:
+			// Drop oldest queued snapshot and push the freshest one.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- raw:
+			default:
+			}
+		}
+	}
+	s.uiSubMu.Unlock()
+}
+
 func (s *AppState) SetPaused(paused bool) {
 	s.mu.Lock()
 	s.paused = paused
 	s.mu.Unlock()
+	s.logger("flickd").Info("sync state updated", "paused", paused)
+	s.notifyUI()
 }
 
 func (s *AppState) IsPaused() bool {
@@ -206,17 +274,27 @@ func (s *AppState) IsPaused() bool {
 // HandleLocalClipboardChange processes an OS clipboard update event.
 // Sensitive items, empty text, paused state, and EchoGuard-suppressed hashes are never synced.
 func (s *AppState) HandleLocalClipboardChange(ev clipboard.Event) (protocol.TransferHistoryItem, bool) {
-	if ev.IsSensitive || ev.Text == "" {
+	if ev.IsSensitive {
+		s.logger("clipboard").Debug("skipped sensitive clipboard item")
+		return protocol.TransferHistoryItem{}, false
+	}
+	if ev.Text == "" {
 		return protocol.TransferHistoryItem{}, false
 	}
 	if s.IsPaused() {
+		s.logger("clipboard").Debug("skipped local clipboard change while paused")
 		return protocol.TransferHistoryItem{}, false
 	}
 	hash := protocol.SHA256Hex([]byte(ev.Text))
 	if s.echoGuard.ShouldSuppress(hash) {
 		return protocol.TransferHistoryItem{}, false
 	}
-	return s.SendText(ev.Text), true
+	item := s.SendText(ev.Text)
+	s.logger("clipboard").Info("synced local clipboard text",
+		"transfer_id", item.ID,
+		"size_bytes", item.SizeBytes,
+	)
+	return item, true
 }
 
 // StartClipboardWatcher starts the event-driven OS clipboard listener until ctx is canceled.
@@ -243,6 +321,7 @@ func (s *AppState) prependHistory(item protocol.TransferHistoryItem) {
 	s.mu.Lock()
 	s.history = append([]protocol.TransferHistoryItem{item}, s.history...)
 	s.mu.Unlock()
+	s.notifyUI()
 }
 
 func (s *AppState) SendText(text string) protocol.TransferHistoryItem {
@@ -297,6 +376,7 @@ func (s *AppState) LANHandler() http.Handler {
 func (s *AppState) UIHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/snapshot", s.handleAPISnapshot)
+	mux.HandleFunc("GET /api/events", s.handleAPIEvents)
 	mux.HandleFunc("POST /api/pairing-qr", s.handleAPIPairingQR)
 	mux.HandleFunc("POST /api/pause", s.handleAPIPause)
 	mux.HandleFunc("POST /api/send-text", s.handleAPISendText)
@@ -320,6 +400,7 @@ func (s *AppState) StartLANServer(ctx context.Context, addr string) error {
 	srv := &http.Server{
 		Handler:           s.LANHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          logging.StdErrorLogger(s.Logger, "lan-http"),
 	}
 
 	go func() {
@@ -345,6 +426,7 @@ func (s *AppState) StartUIServer(ctx context.Context, addr string) error {
 	srv := &http.Server{
 		Handler:           s.UIHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          logging.StdErrorLogger(s.Logger, "ui-http"),
 	}
 
 	go func() {
@@ -370,8 +452,12 @@ func (s *AppState) verifiedPeerFromRequest(r *http.Request) (protocol.PairedPeer
 }
 
 func (s *AppState) handlePair(w http.ResponseWriter, r *http.Request) {
+	pairLog := s.logger("pairing")
+	remoteIP := remoteHostIP(r.RemoteAddr)
+
 	var req protocol.PairRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		pairLog.Warn("pairing rejected", "remote", remoteIP, "reason", "invalid_json")
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid JSON body"})
 		return
 	}
@@ -379,6 +465,7 @@ func (s *AppState) handlePair(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.DeviceID) == "" ||
 		strings.TrimSpace(req.DeviceName) == "" ||
 		strings.TrimSpace(req.Platform) == "" {
+		pairLog.Warn("pairing rejected", "remote", remoteIP, "reason", "missing_required_fields")
 		writeJSON(w, http.StatusBadRequest, errorBody{
 			Error: "deviceId, deviceName, and platform are required",
 		})
@@ -387,17 +474,18 @@ func (s *AppState) handlePair(w http.ResponseWriter, r *http.Request) {
 
 	certDER, err := crypto.ParseCertPEMDER(req.CertPEM)
 	if err != nil {
+		pairLog.Warn("pairing rejected", "remote", remoteIP, "reason", "invalid_cert", "err", err)
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: err.Error()})
 		return
 	}
 
 	now := protocol.NowMs()
 	if err := s.PairingTokens.ConsumeToken(req.PairingToken, now); err != nil {
+		pairLog.Warn("pairing rejected", "remote", remoteIP, "reason", err.Error())
 		writeJSON(w, http.StatusUnauthorized, errorBody{Error: err.Error()})
 		return
 	}
 
-	remoteIP := remoteHostIP(r.RemoteAddr)
 	peerFP := crypto.ComputeCertFingerprint(certDER)
 	peer := protocol.PairedPeer{
 		DeviceID:        strings.TrimSpace(req.DeviceID),
@@ -409,6 +497,7 @@ func (s *AppState) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.TrustStore.UpsertPeer(peer, req.CertPEM); err != nil {
+		pairLog.Error("failed to persist paired peer", "remote", remoteIP, "err", err)
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: err.Error()})
 		return
 	}
@@ -417,6 +506,15 @@ func (s *AppState) handlePair(w http.ResponseWriter, r *http.Request) {
 	peerCopy := peer
 	s.pairedPeer = &peerCopy
 	s.mu.Unlock()
+	s.notifyUI()
+
+	pairLog.Info("peer paired",
+		"peer", peer.DeviceName,
+		"device_id", peer.DeviceID,
+		"platform", peer.Platform,
+		"remote", remoteIP,
+		"fingerprint", logging.ShortFingerprint(peerFP),
+	)
 
 	resp := protocol.PairResponse{
 		DeviceID:        s.DeviceID,
@@ -435,13 +533,14 @@ var wsUpgrader = websocket.Upgrader{
 }
 
 func (s *AppState) handleWS(w http.ResponseWriter, r *http.Request) {
+	wsLog := s.logger("ws")
 	peer, ok := s.verifiedPeerFromRequest(r)
 	if !ok {
 		certCount := 0
 		if r.TLS != nil {
 			certCount = len(r.TLS.PeerCertificates)
 		}
-		log.Printf("flickd: /ws rejected from %s (peerCerts=%d)", r.RemoteAddr, certCount)
+		wsLog.Warn("control lane rejected", "remote", r.RemoteAddr, "peer_certs", certCount)
 		writeJSON(w, http.StatusForbidden, errorBody{
 			Error: "mTLS client certificate required for Control Lane",
 		})
@@ -450,23 +549,30 @@ func (s *AppState) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("flickd: /ws upgrade failed for %s: %v", peer.DeviceName, err)
+		wsLog.Warn("websocket upgrade failed", "peer", peer.DeviceName, "remote", r.RemoteAddr, "err", err)
 		return
 	}
-	log.Printf("flickd: /ws connected peer=%s (%s)", peer.DeviceName, r.RemoteAddr)
+	wsLog.Info("peer connected", "peer", peer.DeviceName, "remote", r.RemoteAddr)
 	s.serveControlSocket(conn, peer)
 }
 
 func (s *AppState) serveControlSocket(conn *websocket.Conn, peer protocol.PairedPeer) {
+	connectedAt := time.Now()
 	defer conn.Close()
 
 	s.activeConns.Add(1)
+	s.notifyUI()
 	defer func() {
 		if s.activeConns.Add(-1) == 0 {
 			s.mu.Lock()
 			s.latencyMs = nil
 			s.mu.Unlock()
 		}
+		s.notifyUI()
+		s.logger("ws").Info("peer disconnected",
+			"peer", peer.DeviceName,
+			"duration_ms", time.Since(connectedAt).Milliseconds(),
+		)
 	}()
 
 	done := make(chan struct{})
@@ -573,8 +679,11 @@ func (s *AppState) serveControlSocket(conn *websocket.Conn, peer protocol.Paired
 			v := rtt
 			s.latencyMs = &v
 			s.mu.Unlock()
+			s.notifyUI()
+			s.logger("ws").Debug("lan rtt updated", "peer", peer.DeviceName, "rtt_ms", rtt)
 		case "clip_text":
 			if s.IsPaused() {
+				s.logger("ws").Debug("ignored incoming clipboard text while paused", "peer", peer.DeviceName, "transfer_id", frame.ID)
 				continue
 			}
 
@@ -606,6 +715,13 @@ func (s *AppState) serveControlSocket(conn *websocket.Conn, peer protocol.Paired
 				TimestampMs:       frame.TimestampMs,
 			}
 			s.prependHistory(item)
+			s.logger("ws").Info("received clipboard text",
+				"peer", peer.DeviceName,
+				"transfer_id", frame.ID,
+				"size_bytes", item.SizeBytes,
+				"copied", copied,
+				"elapsed_ms", elapsedMs,
+			)
 		}
 	}
 
@@ -701,8 +817,10 @@ func (s *AppState) maxUploadLimit() int64 {
 // verifies SHA-256 incrementally, resolves filename collisions before atomic rename,
 // injects CF_HDROP into the Windows clipboard, and broadcasts transfer_complete.
 func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
+	upLog := s.logger("upload")
 	peer, ok := s.verifiedPeerFromRequest(r)
 	if !ok {
+		upLog.Warn("upload rejected", "remote", r.RemoteAddr, "reason", "missing_mtls_cert")
 		writeJSON(w, http.StatusForbidden, errorBody{
 			Error: "mTLS client certificate required for Bulk Data Lane",
 		})
@@ -713,6 +831,7 @@ func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
 	safeName := SanitizeFileName(r.PathValue("fileName"))
 
 	if err := os.MkdirAll(s.SaveDir, 0o755); err != nil {
+		upLog.Error("failed to prepare save directory", "peer", peer.DeviceName, "err", err)
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to prepare save directory"})
 		return
 	}
@@ -725,6 +844,7 @@ func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
 	tmpPath := filepath.Join(s.SaveDir, ".flick-"+protocol.NewUUID()+".tmp")
 	file, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
 	if err != nil {
+		upLog.Error("failed to create temporary upload file", "peer", peer.DeviceName, "transfer_id", transferID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to create temporary upload file"})
 		return
 	}
@@ -739,16 +859,19 @@ func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
 		_ = os.Remove(tmpPath)
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(copyErr, &maxBytesErr) {
+			upLog.Warn("upload rejected", "peer", peer.DeviceName, "transfer_id", transferID, "file", safeName, "reason", "max_size_exceeded")
 			writeJSON(w, http.StatusRequestEntityTooLarge, errorBody{
 				Error: "file exceeds maximum allowed size",
 			})
 			return
 		}
+		upLog.Warn("upload stream read failed", "peer", peer.DeviceName, "transfer_id", transferID, "file", safeName, "err", copyErr)
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "failed to read upload stream"})
 		return
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)
+		upLog.Error("failed to flush uploaded file", "peer", peer.DeviceName, "transfer_id", transferID, "file", safeName, "err", closeErr)
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to flush destination file"})
 		return
 	}
@@ -759,6 +882,7 @@ func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if expected != "" {
 		if !strings.EqualFold(expected, actualHash) {
 			_ = os.Remove(tmpPath)
+			upLog.Warn("upload checksum mismatch", "peer", peer.DeviceName, "transfer_id", transferID, "file", safeName)
 			writeJSON(w, http.StatusUnprocessableEntity, errorBody{Error: "sha256 checksum mismatch"})
 			return
 		}
@@ -776,6 +900,7 @@ func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	if resolveErr != nil || renameErr != nil {
 		_ = os.Remove(tmpPath)
+		upLog.Error("failed to finalize uploaded file", "peer", peer.DeviceName, "transfer_id", transferID, "file", safeName)
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to finalize uploaded file"})
 		return
 	}
@@ -824,11 +949,58 @@ func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
 		TimestampMs:       protocol.NowMs(),
 	}
 	s.prependHistory(item)
+	upLog.Info("file received",
+		"peer", peer.DeviceName,
+		"transfer_id", transferID,
+		"file", finalName,
+		"size_bytes", totalBytes,
+		"elapsed_ms", elapsedMs,
+		"sha256_verified", sha256Verified,
+		"copied", copiedToClipboard,
+	)
 	writeJSON(w, http.StatusOK, item)
 }
 
 func (s *AppState) handleAPISnapshot(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.Snapshot())
+}
+
+func (s *AppState) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "streaming unsupported"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	sub := s.subscribeUI()
+	defer s.unsubscribeUI(sub)
+
+	if initial, err := json.Marshal(s.Snapshot()); err == nil {
+		_, _ = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", initial)
+		flusher.Flush()
+	}
+
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case payload := <-sub:
+			_, _ = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", payload)
+			flusher.Flush()
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 func (s *AppState) handleAPIPairingQR(w http.ResponseWriter, _ *http.Request) {

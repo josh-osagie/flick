@@ -3,14 +3,17 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
+	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
 	"flick/backend/internal/crypto"
 	"flick/backend/internal/discovery"
+	"flick/backend/internal/logging"
 	"flick/backend/internal/protocol"
 	"flick/backend/internal/transport"
 )
@@ -20,10 +23,35 @@ func main() {
 	configDir := crypto.DefaultConfigDir()
 	saveDir := transport.DefaultSaveDir()
 
+	logDir := strings.TrimSpace(os.Getenv("FLICK_LOG_DIR"))
+	if logDir == "" {
+		logDir = filepath.Join(configDir, "logs")
+	}
+
+	logger, logPath, closeLogs, err := logging.Setup(logging.Config{
+		Level:  logging.ParseLevel(os.Getenv("FLICK_LOG_LEVEL")),
+		LogDir: logDir,
+	})
+	if err != nil {
+		// Fall back to console-only logging if the local log file cannot be opened.
+		logger, _, closeLogs, _ = logging.Setup(logging.Config{
+			Level: logging.ParseLevel(os.Getenv("FLICK_LOG_LEVEL")),
+		})
+		logger.With("component", "flickd").Warn("local log file unavailable, using console only", "dir", logDir, "err", err)
+	}
+	defer func() { _ = closeLogs() }()
+	slog.SetDefault(logger)
+
+	appLog := logger.With("component", "flickd")
+	discLog := logger.With("component", "discovery")
+	clipLog := logger.With("component", "clipboard")
+
 	state, err := transport.NewAppState(lanIP, protocol.DefaultLANPort, configDir, saveDir)
 	if err != nil {
-		log.Fatalf("flickd: failed to initialize state: %v", err)
+		appLog.Error("failed to initialize state", "err", err)
+		os.Exit(1)
 	}
+	state.Logger = logger
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -31,6 +59,15 @@ func main() {
 	lanAddr := fmt.Sprintf("0.0.0.0:%d", protocol.DefaultLANPort)
 	uiAddr := fmt.Sprintf("127.0.0.1:%d", protocol.DefaultUIPort)
 	udpAddr := fmt.Sprintf("0.0.0.0:%d", discovery.DefaultUDPPort)
+
+	appLog.Info("starting flickd",
+		"device", state.DeviceName,
+		"device_id", state.DeviceID,
+		"fingerprint", logging.ShortFingerprint(state.CertFingerprint),
+	)
+	if logPath != "" {
+		appLog.Info("local log file ready", "path", logPath)
+	}
 
 	discCfg := discovery.Config{
 		DeviceID:        state.DeviceID,
@@ -41,22 +78,27 @@ func main() {
 	}
 
 	if _, err := discovery.StartMDNS(ctx, discCfg); err != nil {
-		log.Printf("flickd: warning: mDNS advertisement unavailable (%v); falling back to UDP beacon", err)
+		discLog.Warn("mDNS unavailable, falling back to UDP beacon", "err", err)
 	} else {
-		log.Printf("flickd: mDNS advertising %s.%s on %s:%d", discovery.MDNSService, discovery.MDNSDomain, lanIP, protocol.DefaultLANPort)
+		discLog.Info("mDNS advertising",
+			"service", discovery.MDNSService+"."+discovery.MDNSDomain,
+			"lan", fmt.Sprintf("%s:%d", lanIP, protocol.DefaultLANPort),
+		)
 	}
 
 	udpBeacon, err := discovery.ListenUDPBeacon(udpAddr, discCfg)
 	if err != nil {
-		log.Printf("flickd: warning: UDP discovery beacon unavailable on %s (%v)", udpAddr, err)
+		discLog.Warn("UDP discovery beacon unavailable", "addr", udpAddr, "err", err)
 	} else {
-		log.Printf("flickd: UDP discovery beacon listening on udp://%s", udpAddr)
+		discLog.Info("UDP discovery beacon listening", "addr", "udp://"+udpAddr)
 	}
 
-	log.Printf("flickd: device=%s (%s) fingerprint=%s", state.DeviceName, state.DeviceID, state.CertFingerprint)
-	log.Printf("flickd: mTLS LAN server listening on https://%s (LAN %s:%d)", lanAddr, lanIP, protocol.DefaultLANPort)
-	log.Printf("flickd: local UI API listening on http://%s", uiAddr)
-	log.Printf("flickd: starting event-driven clipboard watcher")
+	appLog.Info("mTLS LAN server listening",
+		"addr", "https://"+lanAddr,
+		"lan", fmt.Sprintf("%s:%d", lanIP, protocol.DefaultLANPort),
+	)
+	appLog.Info("local UI API listening", "addr", "http://"+uiAddr)
+	clipLog.Info("starting event-driven clipboard watcher")
 
 	errCh := make(chan error, 4)
 	go func() {
@@ -68,22 +110,24 @@ func main() {
 	if udpBeacon != nil {
 		go func() {
 			if err := udpBeacon.Serve(ctx); err != nil {
-				log.Printf("flickd: UDP discovery beacon stopped: %v", err)
+				discLog.Warn("UDP discovery beacon stopped", "err", err)
 			}
 		}()
 	}
 	go func() {
 		if err := state.StartClipboardWatcher(ctx); err != nil {
-			log.Printf("flickd: clipboard watcher stopped: %v", err)
+			clipLog.Warn("clipboard watcher stopped", "err", err)
 		}
 	}()
 
 	select {
 	case <-ctx.Done():
-		log.Printf("flickd: shutting down cleanly")
+		appLog.Info("shutting down cleanly")
 	case err := <-errCh:
 		if err != nil {
-			log.Fatalf("flickd: server error: %v", err)
+			appLog.Error("server exited with error", "err", err)
+			_ = closeLogs()
+			os.Exit(1)
 		}
 	}
 }

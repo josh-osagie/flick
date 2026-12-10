@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(__dirname, "..", "backend");
+const repoRoot = path.resolve(__dirname, "..", "..", "..");
+const defaultDevLogDir = path.join(repoRoot, "logs");
 
 function resolveGoBinary() {
   const probe = spawnSync("go", ["version"], { stdio: "ignore" });
@@ -36,6 +38,10 @@ const goBin = resolveGoBinary();
 const child = spawn(goBin, ["run", "./cmd/flickd"], {
   cwd: backendDir,
   stdio: "inherit",
+  env: {
+    ...process.env,
+    FLICK_LOG_DIR: process.env.FLICK_LOG_DIR || defaultDevLogDir,
+  },
 });
 
 child.on("exit", (code, signal) => {

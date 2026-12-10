@@ -1,0 +1,119 @@
+import { AnimatePresence, motion } from "framer-motion";
+import { formatSpeed, getTransferQuip, springs } from "@flick/ui-kit";
+import type { TransferHistoryItem } from "@flick/protocol";
+import type { ActiveTransfer } from "../lib/bridge";
+import { BoltDoodle, MagnetDoodle, PaperPlaneDoodle, SquiggleProgress } from "./Doodles";
+
+interface FloatingPillProps {
+  activeTransfer: ActiveTransfer | null;
+  latestEvent: TransferHistoryItem | null;
+  paused: boolean;
+  onDismiss: () => void;
+  onCopyLatest?: () => void;
+}
+
+export function FloatingPill({
+  activeTransfer,
+  latestEvent,
+  paused,
+  onDismiss,
+  onCopyLatest,
+}: FloatingPillProps) {
+  const mode = activeTransfer ? "transferring" : latestEvent ? "landed" : "idle";
+
+  return (
+    <div className="pointer-events-none flex items-center justify-center px-4">
+      <motion.div
+        layout
+        transition={{ type: "spring", ...springs.pillMorph }}
+        className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-white/15 bg-[#141416]/95 px-4 py-2 text-[#FAF9F5] shadow-[0_14px_36px_rgba(20,20,22,0.38)] backdrop-blur-md"
+      >
+        <AnimatePresence mode="wait" initial={false}>
+          {mode === "transferring" && activeTransfer && (
+            <motion.div
+              key="transferring"
+              initial={{ opacity: 0, scale: 0.94 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.94 }}
+              className="flex items-center gap-3"
+            >
+              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#7C3AED] text-white">
+                <BoltDoodle className="h-3.5 w-3.5" />
+              </span>
+              <div className="flex flex-col leading-tight">
+                <span className="max-w-[220px] truncate text-xs font-semibold tracking-tight text-white">
+                  {activeTransfer.label}
+                </span>
+                <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                  <SquiggleProgress progress={activeTransfer.progress} />
+                  <span className="font-mono text-[#A78BFA]">
+                    {formatSpeed(activeTransfer.speedBytesPerSec)}
+                  </span>
+                </div>
+              </div>
+            </motion.div>
+          )}
+
+          {mode === "landed" && latestEvent && (
+            <motion.div
+              key={latestEvent.id}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              className="flex items-center gap-2.5"
+            >
+              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#10B981] text-[#141416]">
+                {latestEvent.direction === "incoming" ? (
+                  <MagnetDoodle className="h-3.5 w-3.5" />
+                ) : (
+                  <PaperPlaneDoodle className="h-3.5 w-3.5" />
+                )}
+              </span>
+              <span className="max-w-[320px] truncate text-xs font-medium text-zinc-100">
+                {getTransferQuip({
+                  direction: latestEvent.direction,
+                  kind: latestEvent.kind,
+                  peerName: latestEvent.peerName,
+                  fileName: latestEvent.fileName,
+                  sizeBytes: latestEvent.sizeBytes,
+                  elapsedMs: latestEvent.elapsedMs,
+                })}
+              </span>
+              {onCopyLatest && latestEvent.previewText && (
+                <button
+                  type="button"
+                  onClick={onCopyLatest}
+                  className="cursor-pointer rounded-full bg-[#7C3AED] px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-[#8B5CF6]"
+                >
+                  Copy
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onDismiss}
+                className="cursor-pointer rounded-full px-1.5 text-xs text-zinc-400 transition hover:text-white"
+                aria-label="Dismiss pill"
+              >
+                ×
+              </button>
+            </motion.div>
+          )}
+
+          {mode === "idle" && (
+            <motion.div
+              key="idle"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="flex items-center px-1.5"
+            >
+              <span className="text-[11px] font-medium text-zinc-300">
+                {paused ? "shh — sync paused" : "flick listening on LAN"}
+              </span>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </motion.div>
+    </div>
+  );
+}

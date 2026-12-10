@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+.expo/
+web-build/
+apps/desktop/backend/bin/
+apps/mobile/dist-apk/
+apps/mobile/android/
+apps/mobile/ios/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
+
+# Secrets & local pairing keys
+*.pem
+*.key
+.env
+.env.local
+.scratch
+docs/agents

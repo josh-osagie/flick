@@ -1,0 +1,27 @@
+{
+  "name": "@flick/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start --dev-client",
+    "android": "expo run:android",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@flick/protocol": "workspace:*",
+    "@flick/ui-kit": "workspace:*",
+    "expo": "~53.0.0",
+    "expo-camera": "~16.1.11",
+    "expo-clipboard": "~7.1.0",
+    "expo-dev-client": "~5.2.4",
+    "expo-document-picker": "~13.1.0",
+    "react": "19.0.0",
+    "react-native": "0.79.6"
+  },
+  "devDependencies": {
+    "@types/react": "~19.0.0",
+    "typescript": "^5.8.2"
+  }
+}

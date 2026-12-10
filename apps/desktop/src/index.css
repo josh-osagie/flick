@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --violet: #7c3aed;
+    --violet-bright: #8338ec;
+    --violet-soft: #a78bfa;
+    --charcoal: #141416;
+    --charcoal-elevated: #1c1c20;
+    --paper: #faf9f5;
+    --surface: #ffffff;
+    --surface-alt: #f3f1ea;
+    --ink: #141416;
+    --ink-muted: #71717a;
+    --stroke: #27272a;
+    --stroke-soft: #e4e4e7;
+    --mint: #10b981;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    margin: 0;
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    background-color: var(--paper);
+  }
+}
+
+.font-hand {
+  font-family: "Caveat", cursive;
+}
+
+.paper-grid {
+  background-color: var(--paper);
+  background-image: radial-gradient(rgba(20, 20, 22, 0.08) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.violet-hero-bg {
+  background: radial-gradient(circle at 50% 0%, #8b46f5 0%, #7c3aed 55%, #7331e6 100%);
+}

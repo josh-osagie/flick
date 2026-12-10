@@ -1,0 +1,35 @@
+{
+  "expo": {
+    "name": "Flick",
+    "slug": "flick",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Flick to scan your PC's pairing QR code over local Wi-Fi."
+        }
+      ]
+    ],
+    "android": {
+      "package": "dev.joshosagie.flick",
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO"
+      ]
+    },
+    "extra": {
+      "eas": {
+        "projectId": "050c3dad-9ab2-49f9-8208-1d656fc5a735"
+      }
+    }
+  }
+}

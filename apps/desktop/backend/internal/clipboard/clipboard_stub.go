@@ -9,9 +9,10 @@ import (
 
 // StubEngine is a non-Windows in-memory fallback implementing Engine.
 type StubEngine struct {
-	mu    sync.RWMutex
-	text  string
-	files []string
+	mu       sync.RWMutex
+	text     string
+	imagePNG []byte
+	files    []string
 }
 
 // New returns a non-Windows stub clipboard engine.
@@ -25,9 +26,29 @@ func (e *StubEngine) ReadText() (string, bool, error) {
 	return e.text, false, nil
 }
 
+func (e *StubEngine) ReadImage() ([]byte, bool, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(e.imagePNG) == 0 {
+		return nil, false, nil
+	}
+	cp := make([]byte, len(e.imagePNG))
+	copy(cp, e.imagePNG)
+	return cp, false, nil
+}
+
 func (e *StubEngine) WriteText(text string) error {
 	e.mu.Lock()
 	e.text = text
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *StubEngine) WriteImage(pngBytes []byte) error {
+	e.mu.Lock()
+	cp := make([]byte, len(pngBytes))
+	copy(cp, pngBytes)
+	e.imagePNG = cp
 	e.mu.Unlock()
 	return nil
 }

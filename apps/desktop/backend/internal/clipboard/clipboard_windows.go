@@ -19,8 +19,10 @@ import (
 )
 
 const (
+	cfDIB             = 8
 	cfUnicodeText     = 13
 	cfHDrop           = 15
+	cfDIBV5           = 17
 	gmemMoveable      = 0x0002
 	gmemZeroInit      = 0x0040
 	wmDestroy         = 0x0002
@@ -30,6 +32,7 @@ const (
 	// HWND_MESSAGE = (HWND)-3
 	hwndMessage = ^uintptr(2)
 
+	formatPNG               = "PNG"
 	formatExcludeMonitor    = "ExcludeClipboardContentFromMonitorProcessing"
 	formatCanIncludeHistory = "CanIncludeInClipboardHistory"
 )
@@ -101,12 +104,27 @@ var (
 	fmtExcludeMonitor    uint32
 	fmtCanIncludeHistory uint32
 
+	pngFormatOnce sync.Once
+	fmtPNG        uint32
+
 	watcherClassSeq atomic.Uint64
 	watcherMu       sync.RWMutex
 	watcherSignals  = make(map[uintptr]chan struct{})
 	wndProcOnce     sync.Once
 	wndProcPtr      uintptr
 )
+
+// RegisterPNGFormat registers the standard Windows "PNG" clipboard format used by
+// Snipping Tool, browsers, Slack, Discord, and Figma.
+func RegisterPNGFormat() uint32 {
+	pngFormatOnce.Do(func() {
+		if ptr, err := windows.UTF16PtrFromString(formatPNG); err == nil {
+			r, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(ptr)))
+			fmtPNG = uint32(r)
+		}
+	})
+	return fmtPNG
+}
 
 // RegisterSensitiveFormats registers the Windows clipboard format IDs used by
 // password managers and OS security features to mark concealed clipboard items.
@@ -132,6 +150,7 @@ type WindowsEngine struct {
 // New returns the native Windows clipboard engine.
 func New() Engine {
 	RegisterSensitiveFormats()
+	RegisterPNGFormat()
 	return &WindowsEngine{}
 }
 
@@ -281,6 +300,214 @@ func (e *WindowsEngine) WriteText(text string) error {
 	}
 
 	return nil
+}
+
+func readClipboardBytesLocked(format uint32) ([]byte, error) {
+	if format == 0 || !isFormatAvailable(format) {
+		return nil, nil
+	}
+	hMem, _, err := procGetClipboardData.Call(uintptr(format))
+	if hMem == 0 {
+		if err != nil && err != syscall.Errno(0) {
+			return nil, fmt.Errorf("GetClipboardData(%d) failed: %w", format, err)
+		}
+		return nil, nil
+	}
+	ptr, _, err := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		if err != nil && err != syscall.Errno(0) {
+			return nil, fmt.Errorf("GlobalLock(%d) failed: %w", format, err)
+		}
+		return nil, errors.New("GlobalLock returned nil")
+	}
+	defer procGlobalUnlock.Call(hMem)
+
+	byteSize, _, _ := procGlobalSize.Call(hMem)
+	if byteSize == 0 {
+		return nil, nil
+	}
+	src := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(byteSize))
+	out := make([]byte, len(src))
+	copy(out, src)
+	return out, nil
+}
+
+func allocGlobalBytes(data []byte) (uintptr, error) {
+	hMem, _, err := procGlobalAlloc.Call(gmemMoveable|gmemZeroInit, uintptr(len(data)))
+	if hMem == 0 {
+		return 0, fmt.Errorf("GlobalAlloc failed: %w", err)
+	}
+	ptr, _, err := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		_, _, _ = procGlobalFree.Call(hMem)
+		return 0, fmt.Errorf("GlobalLock failed: %w", err)
+	}
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(data))
+	copy(dst, data)
+	_, _, _ = procGlobalUnlock.Call(hMem)
+	return hMem, nil
+}
+
+// readImageLocked reads an image from an already-open clipboard as PNG bytes.
+// Checks the registered "PNG" format first, falling back to CF_DIBV5 / CF_DIB.
+func readImageLocked() ([]byte, error) {
+	pngFmt := RegisterPNGFormat()
+	if isFormatAvailable(pngFmt) {
+		raw, err := readClipboardBytesLocked(pngFmt)
+		if err == nil && len(raw) > 0 {
+			return raw, nil
+		}
+	}
+	if isFormatAvailable(cfDIBV5) {
+		dib, err := readClipboardBytesLocked(cfDIBV5)
+		if err == nil && len(dib) > 0 {
+			if pngBytes, convErr := DecodeDIBToPNG(dib); convErr == nil {
+				return pngBytes, nil
+			}
+		}
+	}
+	if isFormatAvailable(cfDIB) {
+		dib, err := readClipboardBytesLocked(cfDIB)
+		if err != nil {
+			return nil, err
+		}
+		if len(dib) > 0 {
+			return DecodeDIBToPNG(dib)
+		}
+	}
+	return nil, nil
+}
+
+// ReadImage reads an image from the Windows clipboard as PNG bytes.
+// If the clipboard contains a sensitive/concealed item, it returns (nil, true, nil).
+func (e *WindowsEngine) ReadImage() ([]byte, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if err := openClipboardWithRetry(); err != nil {
+		return nil, false, err
+	}
+	defer procCloseClipboard.Call()
+
+	if isCurrentClipboardSensitiveLocked() {
+		return nil, true, nil
+	}
+
+	pngBytes, err := readImageLocked()
+	return pngBytes, false, err
+}
+
+// WriteImage writes both the registered "PNG" format and standard 32-bit BI_RGB CF_DIB
+// to the Windows clipboard in a single OpenClipboard session so Ctrl+V works seamlessly
+// across browsers, Slack, Discord, and Figma.
+func (e *WindowsEngine) WriteImage(pngBytes []byte) error {
+	normalizedPNG, err := EncodeImageAsPNG(pngBytes)
+	if err != nil {
+		return err
+	}
+	dibBytes, err := EncodePNGToDIB(normalizedPNG)
+	if err != nil {
+		return err
+	}
+
+	pngFmt := RegisterPNGFormat()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	var hMemPNG uintptr
+	if pngFmt != 0 {
+		hMemPNG, err = allocGlobalBytes(normalizedPNG)
+		if err != nil {
+			return err
+		}
+	}
+
+	hMemDIB, err := allocGlobalBytes(dibBytes)
+	if err != nil {
+		if hMemPNG != 0 {
+			_, _, _ = procGlobalFree.Call(hMemPNG)
+		}
+		return err
+	}
+
+	if err := openClipboardWithRetry(); err != nil {
+		if hMemPNG != 0 {
+			_, _, _ = procGlobalFree.Call(hMemPNG)
+		}
+		_, _, _ = procGlobalFree.Call(hMemDIB)
+		return err
+	}
+	defer procCloseClipboard.Call()
+
+	if r, _, err := procEmptyClipboard.Call(); r == 0 {
+		if hMemPNG != 0 {
+			_, _, _ = procGlobalFree.Call(hMemPNG)
+		}
+		_, _, _ = procGlobalFree.Call(hMemDIB)
+		return fmt.Errorf("EmptyClipboard failed: %w", err)
+	}
+
+	// Once SetClipboardData succeeds, Windows owns the handle; do NOT call GlobalFree.
+	if hMemPNG != 0 {
+		if r, _, err := procSetClipboardData.Call(uintptr(pngFmt), hMemPNG); r == 0 {
+			_, _, _ = procGlobalFree.Call(hMemPNG)
+			_, _, _ = procGlobalFree.Call(hMemDIB)
+			return fmt.Errorf("SetClipboardData(PNG) failed: %w", err)
+		}
+	}
+
+	if r, _, err := procSetClipboardData.Call(cfDIB, hMemDIB); r == 0 {
+		_, _, _ = procGlobalFree.Call(hMemDIB)
+		return fmt.Errorf("SetClipboardData(CF_DIB) failed: %w", err)
+	}
+
+	return nil
+}
+
+// readClipboardEvent inspects the current Windows clipboard in a single OpenClipboard
+// session and returns an Event for sensitive items, plain text, or images.
+func (e *WindowsEngine) readClipboardEvent() (Event, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if err := openClipboardWithRetry(); err != nil {
+		return Event{}, false, err
+	}
+	defer procCloseClipboard.Call()
+
+	if isCurrentClipboardSensitiveLocked() {
+		return Event{IsSensitive: true}, true, nil
+	}
+
+	if isFormatAvailable(cfUnicodeText) {
+		hMem, _, _ := procGetClipboardData.Call(cfUnicodeText)
+		if hMem != 0 {
+			ptr, _, _ := procGlobalLock.Call(hMem)
+			if ptr != 0 {
+				byteSize, _, _ := procGlobalSize.Call(hMem)
+				var text string
+				if byteSize >= 2 {
+					buf := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), int(byteSize/2))
+					text = DecodeUTF16NullTerminated(buf)
+				}
+				_, _, _ = procGlobalUnlock.Call(hMem)
+				if text != "" {
+					return Event{Text: text}, true, nil
+				}
+			}
+		}
+	}
+
+	pngBytes, err := readImageLocked()
+	if err != nil {
+		return Event{}, false, err
+	}
+	if len(pngBytes) > 0 {
+		return Event{ImagePNG: pngBytes}, true, nil
+	}
+
+	return Event{}, false, nil
 }
 
 // WriteFiles writes one or more file paths as CF_HDROP (DROPFILES) to the Windows clipboard
@@ -456,17 +683,11 @@ func (e *WindowsEngine) Watch(ctx context.Context, onChange func(Event)) error {
 				case <-ctx.Done():
 					return
 				case <-sig:
-					text, sensitive, err := e.ReadText()
-					if err != nil {
+					ev, ok, err := e.readClipboardEvent()
+					if err != nil || !ok {
 						continue
 					}
-					if sensitive {
-						onChange(Event{IsSensitive: true})
-						continue
-					}
-					if text != "" {
-						onChange(Event{Text: text, IsSensitive: false})
-					}
+					onChange(ev)
 				}
 			}
 		}()

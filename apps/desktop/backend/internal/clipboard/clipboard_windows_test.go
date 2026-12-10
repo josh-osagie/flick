@@ -33,6 +33,19 @@ func TestWindowsSensitiveFormatRegistration(t *testing.T) {
 	}
 }
 
+func TestWindowsPNGFormatRegistration(t *testing.T) {
+	pngFmt1 := RegisterPNGFormat()
+	if pngFmt1 == 0 {
+		t.Fatalf("expected non-zero format ID for PNG")
+	}
+	if pngFmt1 < 0xC000 || pngFmt1 > 0xFFFF {
+		t.Fatalf("PNG format ID 0x%X outside Win32 registered range 0xC000..0xFFFF", pngFmt1)
+	}
+	if pngFmt2 := RegisterPNGFormat(); pngFmt1 != pngFmt2 {
+		t.Fatalf("RegisterPNGFormat not idempotent: %d vs %d", pngFmt1, pngFmt2)
+	}
+}
+
 func TestWindowsWatchLifecycle(t *testing.T) {
 	engine := New()
 	ctx, cancel := context.WithCancel(context.Background())

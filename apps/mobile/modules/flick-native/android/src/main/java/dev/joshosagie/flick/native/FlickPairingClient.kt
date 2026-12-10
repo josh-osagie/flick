@@ -14,6 +14,8 @@ import java.net.URL
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.Principal
+import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -22,11 +24,14 @@ import java.util.Calendar
 import java.util.UUID
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
 import javax.net.ssl.TrustManager
+import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
 import javax.security.auth.x500.X500Principal
+import java.net.Socket
 
 data class QrPairingPayload(
     val v: Int,
@@ -241,18 +246,57 @@ class FlickPairingClient(private val context: Context) {
      * against the pinned SHA-256 fingerprint.
      */
     fun buildMtlsSslContext(peer: PinnedPeer): Pair<SSLContext, X509TrustManager> {
-        // Ensure our Android Keystore keypair + cert exist before loading KeyManagerFactory.
+        // Ensure our Android Keystore keypair + cert exist before reading private key & chain.
         getOrCreateIdentity()
 
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-            init(keyStore, null)
+        val privateKey = keyStore.getKey(KEY_ALIAS, null) as? PrivateKey
+            ?: throw PairingException("AndroidKeyStore private key missing for $KEY_ALIAS")
+        val certChain = keyStore.getCertificateChain(KEY_ALIAS)
+            ?.mapNotNull { it as? X509Certificate }
+            ?.toTypedArray()
+            ?.takeIf { it.isNotEmpty() }
+            ?: throw PairingException("AndroidKeyStore certificate chain missing for $KEY_ALIAS")
+
+        // Use a direct X509ExtendedKeyManager instead of KeyManagerFactory.init(AndroidKeyStore, null),
+        // which fails on Android 10+ / MIUI when accessing hardware-backed AndroidKeyStore keys.
+        val keyManager = object : X509ExtendedKeyManager() {
+            override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> =
+                arrayOf(KEY_ALIAS)
+
+            override fun chooseClientAlias(
+                keyType: Array<out String>?,
+                issuers: Array<out Principal>?,
+                socket: Socket?,
+            ): String = KEY_ALIAS
+
+            override fun chooseEngineClientAlias(
+                keyType: Array<out String>?,
+                issuers: Array<out Principal>?,
+                engine: SSLEngine?,
+            ): String = KEY_ALIAS
+
+            override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = null
+
+            override fun chooseServerAlias(
+                keyType: String?,
+                issuers: Array<out Principal>?,
+                socket: Socket?,
+            ): String? = null
+
+            override fun getCertificateChain(alias: String?): Array<X509Certificate>? =
+                if (alias == KEY_ALIAS) certChain else null
+
+            override fun getPrivateKey(alias: String?): PrivateKey? =
+                if (alias == KEY_ALIAS) privateKey else null
         }
+
         val trustManager = PinnedFingerprintTrustManager(peer.certFingerprint)
+        val keyManagers = arrayOf<KeyManager>(keyManager)
         val trustManagers = arrayOf<TrustManager>(trustManager)
 
         val sslContext = SSLContext.getInstance("TLSv1.3").apply {
-            init(kmf.keyManagers, trustManagers, SecureRandom())
+            init(keyManagers, trustManagers, SecureRandom())
         }
         return sslContext to trustManager
     }

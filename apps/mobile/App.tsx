@@ -18,10 +18,8 @@ import {
   type BarcodeScanningResult,
 } from "expo-camera";
 import * as Clipboard from "expo-clipboard";
-import {
-  QrPairingPayloadSchema,
-  type PairedPeer,
-} from "@flick/protocol";
+import { useFonts } from "expo-font";
+import { QrPairingPayloadSchema, type PairedPeer } from "@flick/protocol";
 import {
   connectToPairedPeer,
   getPairedPeer,
@@ -34,22 +32,29 @@ import {
 } from "./modules/flick-native";
 
 const VIOLET = "#7C3AED";
+const VIOLET_DEEP = "#6D28D9";
 const VIOLET_SOFT = "#EDE9FE";
-const VIOLET_INK = "#6D28D9";
-const CHARCOAL = "#18181B";
-const INK_MUTED = "#78716C";
+const INK = "#141416";
+const INK_MUTED = "#6B6862";
 const PAPER = "#FAF9F6";
 const SURFACE = "#FFFFFF";
-const BORDER_HAIRLINE = "#E7E5E4";
-const MINT_SOFT = "#DCFCE7";
-const MINT_DOT = "#16A34A";
-const MINT_INK = "#15803D";
-const AMBER_SOFT = "#FEF3C7";
-const AMBER_DOT = "#D97706";
+const HAIRLINE = "#E5E3DC";
+
+const EMERALD_INK = "#15803D";
+const EMERALD_DOT = "#22C55E";
+const EMERALD_SOFT = "#ECFDF5";
+const EMERALD_BORDER = "#BBF7D0";
+
 const AMBER_INK = "#B45309";
-const DANGER_SOFT = "#FEE2E2";
+const AMBER_DOT = "#F59E0B";
+const AMBER_SOFT = "#FFFBEB";
+const AMBER_BORDER = "#FDE68A";
+
 const DANGER_INK = "#B91C1C";
-const STONE_SOFT = "#F5F5F4";
+const DANGER_SOFT = "#FEF2F2";
+const DANGER_BORDER = "#FECACA";
+
+const STONE_SOFT = "#F4F3EE";
 const STONE_DOT = "#A8A29E";
 
 type PairingPhase =
@@ -61,6 +66,13 @@ type FeedbackState = {
   tone: "info" | "success" | "error";
   text: string;
 } | null;
+
+function formatLocalTime(date: Date): string {
+  return date.toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
 
 function getDefaultDeviceName(): string {
   if (Platform.OS === "android") {
@@ -85,6 +97,12 @@ function extractErrorMessage(err: unknown): string {
 }
 
 export default function App() {
+  const [fontsLoaded] = useFonts({
+    "Caveat-SemiBold": require("./assets/fonts/Caveat-SemiBold.ttf"),
+    "Caveat-Bold": require("./assets/fonts/Caveat-Bold.ttf"),
+  });
+
+  const [clock, setClock] = useState(() => formatLocalTime(new Date()));
   const [pairedPeer, setPairedPeer] = useState<PairedPeer | null>(null);
   const [loadingPeer, setLoadingPeer] = useState(true);
   const [sessionStatus, setSessionStatus] = useState<SessionStatus>({
@@ -99,6 +117,13 @@ export default function App() {
   });
   const [permission, requestPermission] = useCameraPermissions();
   const scanLockRef = useRef(false);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setClock(formatLocalTime(new Date()));
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, []);
 
   const refreshSessionStatus = useCallback(async () => {
     if (!isFlickNativeAvailable()) {
@@ -196,7 +221,8 @@ export default function App() {
     if (!rawData) {
       setPairingPhase({
         kind: "error",
-        message: "Couldn't read that QR code. Point at the Flick code on your PC.",
+        message:
+          "Couldn't read that QR code. Point at the Flick code on your PC.",
       });
       return;
     }
@@ -207,7 +233,8 @@ export default function App() {
     } catch {
       setPairingPhase({
         kind: "error",
-        message: "That isn't a Flick QR code. Open Flick on your PC to show the code.",
+        message:
+          "That isn't a Flick QR code. Open Flick on your PC to show the code.",
       });
       return;
     }
@@ -216,7 +243,8 @@ export default function App() {
     if (!validated.success) {
       setPairingPhase({
         kind: "error",
-        message: "This QR code isn't recognized by Flick. Generate a new one on your PC.",
+        message:
+          "This QR code isn't recognized by Flick. Generate a new one on your PC.",
       });
       return;
     }
@@ -254,7 +282,7 @@ export default function App() {
       scanLockRef.current = false;
       setFeedback({
         tone: "success",
-        text: `Connected to ${result.deviceName}!`,
+        text: `Paired with ${result.deviceName}.`,
       });
       if (isFlickNativeAvailable()) {
         try {
@@ -321,7 +349,7 @@ export default function App() {
 
       setFeedback({
         tone: "success",
-        text: `Sent to ${pairedPeer.deviceName}!`,
+        text: `Sent to ${pairedPeer.deviceName}.`,
       });
     } catch {
       setFeedback({
@@ -358,224 +386,263 @@ export default function App() {
           ? "connected"
           : "searching";
 
-  const statusLabel =
+  const roundedLatency =
+    sessionStatus.latencyMs !== undefined
+      ? Math.round(sessionStatus.latencyMs)
+      : undefined;
+
+  const statusBadgeLabel =
     effectiveStatus === "checking"
       ? "Checking…"
       : effectiveStatus === "connected"
-        ? sessionStatus.latencyMs !== undefined
-          ? `Connected · ${Math.round(sessionStatus.latencyMs)}ms`
-          : "Connected"
+        ? roundedLatency !== undefined
+          ? `Live · ${roundedLatency}ms`
+          : "Live"
         : effectiveStatus === "paused"
           ? "Paused"
           : effectiveStatus === "searching"
             ? "Connecting…"
             : "Not paired";
 
-  const statusPillStyle =
-    effectiveStatus === "connected"
-      ? styles.statusPillConnected
-      : effectiveStatus === "searching"
-        ? styles.statusPillConnecting
-        : effectiveStatus === "paused"
-          ? styles.statusPillPaused
-          : styles.statusPillNeutral;
+  const heroHeadline =
+    effectiveStatus === "checking"
+      ? `it’s ${clock} · checking Wi-Fi…`
+      : effectiveStatus === "connected" && pairedPeer
+        ? roundedLatency !== undefined
+          ? `it’s ${clock} · ${pairedPeer.deviceName} is ${roundedLatency}ms away`
+          : `it’s ${clock} · ${pairedPeer.deviceName} is live`
+        : effectiveStatus === "paused" && pairedPeer
+          ? `it’s ${clock} · ${pairedPeer.deviceName} is paused`
+          : effectiveStatus === "searching" && pairedPeer
+            ? `it’s ${clock} · looking for ${pairedPeer.deviceName}…`
+            : `it’s ${clock} · ready to pair`;
 
-  const statusDotStyle =
-    effectiveStatus === "connected"
-      ? styles.statusDotConnected
-      : effectiveStatus === "searching"
-        ? styles.statusDotConnecting
-        : effectiveStatus === "paused"
-          ? styles.statusDotPaused
-          : styles.statusDotNeutral;
+  const peerEyebrow = "PAIRED PC";
 
-  const statusTextStyle =
-    effectiveStatus === "connected"
-      ? styles.statusTextConnected
-      : effectiveStatus === "searching"
-        ? styles.statusTextConnecting
-        : effectiveStatus === "paused"
-          ? styles.statusTextPaused
-          : styles.statusTextNeutral;
+  const peerEyebrowStyle = styles.eyebrowSearching;
+
+  const helperCopy =
+    effectiveStatus === "connected" && pairedPeer
+      ? `Sends your latest copied text straight to ${pairedPeer.deviceName}.`
+      : effectiveStatus === "paused"
+        ? "Auto-Sync is paused. Turn it back on below to send copied text."
+        : pairedPeer
+          ? `Waiting for ${pairedPeer.deviceName} on your local Wi-Fi.`
+          : "";
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      <StatusBar barStyle="dark-content" backgroundColor={PAPER} />
+      <StatusBar barStyle="light-content" backgroundColor={VIOLET} />
+
       <ScrollView
-        contentContainerStyle={styles.container}
+        style={styles.scrollView}
+        contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        {/* Clean Single-Line Header */}
-        <View style={styles.header}>
-          <View style={styles.brandRow}>
-            <View style={styles.brandIcon}>
-              <Text style={styles.brandIconText}>⚡</Text>
+        {/* Electric-Violet Editorial Hero Band */}
+        <View style={styles.heroBand}>
+          <View style={styles.heroTopBar}>
+            <View style={styles.brandRow}>
+              <View style={styles.brandMark}>
+                <Text style={styles.brandMarkIcon}>⚡</Text>
+              </View>
+              <Text style={styles.brandName} numberOfLines={1}>
+                Flick
+              </Text>
             </View>
-            <Text style={styles.brandName} numberOfLines={1}>
-              Flick
+
+            <Text style={styles.heroBadgeText} numberOfLines={1}>
+              {statusBadgeLabel}
             </Text>
           </View>
 
-          <View style={[styles.statusPill, statusPillStyle]}>
-            <View style={[styles.statusDot, statusDotStyle]} />
-            <Text style={[styles.statusText, statusTextStyle]} numberOfLines={1}>
-              {statusLabel}
+          <View style={styles.heroHeadlineWrap}>
+            <Text
+              style={[
+                styles.heroHeadline,
+                fontsLoaded && styles.heroHeadlineHand,
+              ]}
+            >
+              {heroHeadline}
+            </Text>
+            <Text style={styles.heroSubline}>
+              Local Wi-Fi clipboard · direct &amp; private
             </Text>
           </View>
         </View>
 
-        {!isFlickNativeAvailable() && (
-          <View style={styles.noticeCard}>
-            <Text style={styles.noticeTitle}>Preview build needed</Text>
-            <Text style={styles.noticeBody}>
-              Install the Android preview app to connect with your PC over Wi-Fi.
-            </Text>
-          </View>
-        )}
-
-        {/* Calm, Spacious Main Card */}
-        <View style={styles.mainCard}>
-          {loadingPeer ? (
-            <View style={styles.loadingState}>
-              <ActivityIndicator color={VIOLET} />
-              <Text style={styles.loadingText}>Checking connection…</Text>
+        {/* Paper Workspace Below Hero */}
+        <View style={styles.body}>
+          {!isFlickNativeAvailable() && (
+            <View style={styles.noticeBar}>
+              <Text style={styles.noticeTitle}>Preview build needed</Text>
+              <Text style={styles.noticeBody}>
+                Install the Android preview app to connect with your PC over
+                Wi-Fi.
+              </Text>
             </View>
-          ) : pairedPeer ? (
-            <View style={styles.pairedContent}>
-              <View style={styles.peerHeader}>
-                <Text style={styles.eyebrow}>CONNECTED PC</Text>
-                <Text style={styles.peerName} numberOfLines={1}>
-                  {pairedPeer.deviceName}
-                </Text>
-              </View>
+          )}
 
-              <View style={styles.actionBlock}>
+          {/* Crisp Single-Surface Main Panel */}
+          <View style={styles.panel}>
+            {loadingPeer ? (
+              <View style={styles.loadingState}>
+                <ActivityIndicator color={VIOLET} />
+                <Text style={styles.loadingText}>Checking connection…</Text>
+              </View>
+            ) : pairedPeer ? (
+              <>
+                <View style={styles.panelSection}>
+                  <View style={styles.peerHeaderRow}>
+                    <View style={styles.peerHeaderCopy}>
+                      <Text style={[styles.eyebrow, peerEyebrowStyle]}>
+                        {peerEyebrow}
+                      </Text>
+                      <Text style={styles.peerName} numberOfLines={1}>
+                        {pairedPeer.deviceName}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.actionBlock}>
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.primaryButton,
+                        pressed && styles.primaryButtonPressed,
+                      ]}
+                      onPress={handleSendCopiedText}
+                    >
+                      <Text style={styles.primaryButtonLabel}>
+                        Send Copied Text
+                      </Text>
+                    </Pressable>
+                    <Text style={styles.helperText}>{helperCopy}</Text>
+                  </View>
+
+                  {feedback && (
+                    <View
+                      style={[
+                        styles.feedbackBanner,
+                        feedback.tone === "success" && styles.feedbackSuccess,
+                        feedback.tone === "error" && styles.feedbackError,
+                        feedback.tone === "info" && styles.feedbackInfo,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.feedbackText,
+                          feedback.tone === "success" &&
+                            styles.feedbackTextSuccess,
+                          feedback.tone === "error" && styles.feedbackTextError,
+                        ]}
+                      >
+                        {feedback.text}
+                      </Text>
+                      <Pressable onPress={() => setFeedback(null)} hitSlop={8}>
+                        <Text style={styles.feedbackDismiss}>✕</Text>
+                      </Pressable>
+                    </View>
+                  )}
+                </View>
+
+                <View style={styles.divider} />
+
+                {/* Clean Horizontal Auto-Sync Row (No Nested Box-in-Box) */}
+                <View style={styles.syncRow}>
+                  <View style={styles.syncCopy}>
+                    <Text style={styles.syncTitle}>Auto-Sync</Text>
+                    <Text style={styles.syncSubtitle}>
+                      {autoSync
+                        ? "Sync copied text automatically"
+                        : "Paused — turn on to resume"}
+                    </Text>
+                  </View>
+                  <Switch
+                    value={autoSync}
+                    onValueChange={(nextValue) => {
+                      void handleToggleAutoSync(nextValue);
+                    }}
+                    trackColor={{ false: "#D6D3CD", true: VIOLET_SOFT }}
+                    thumbColor={autoSync ? VIOLET : "#A8A29E"}
+                  />
+                </View>
+              </>
+            ) : (
+              <View style={styles.emptySection}>
+                <Text
+                  style={[
+                    styles.emptyKicker,
+                    fontsLoaded && styles.emptyKickerHand,
+                  ]}
+                >
+                  quick setup
+                </Text>
+                <Text style={styles.emptyTitle}>Connect your Windows PC</Text>
+                <Text style={styles.emptySubtitle}>
+                  Open Flick on your PC and scan the QR code to share copied
+                  text directly over Wi-Fi.
+                </Text>
+
                 <Pressable
                   style={({ pressed }) => [
                     styles.primaryButton,
+                    styles.fullWidthButton,
                     pressed && styles.primaryButtonPressed,
                   ]}
-                  onPress={handleSendCopiedText}
+                  onPress={handleOpenScanner}
                 >
-                  <Text style={styles.primaryButtonLabel}>Send Copied Text</Text>
+                  <Text style={styles.primaryButtonLabel}>
+                    Scan PC QR Code
+                  </Text>
                 </Pressable>
-                <Text style={styles.helperText}>
-                  Sends your latest copied text straight to {pairedPeer.deviceName}
-                </Text>
-              </View>
 
-              {feedback && (
-                <View
-                  style={[
-                    styles.toast,
-                    feedback.tone === "success" && styles.toastSuccess,
-                    feedback.tone === "error" && styles.toastError,
-                    feedback.tone === "info" && styles.toastInfo,
-                  ]}
-                >
-                  <Text
+                {feedback && (
+                  <View
                     style={[
-                      styles.toastText,
-                      feedback.tone === "success" && styles.toastTextSuccess,
-                      feedback.tone === "error" && styles.toastTextError,
+                      styles.feedbackBanner,
+                      styles.fullWidthFeedback,
+                      feedback.tone === "error"
+                        ? styles.feedbackError
+                        : styles.feedbackInfo,
                     ]}
                   >
-                    {feedback.text}
-                  </Text>
-                  <Pressable onPress={() => setFeedback(null)} hitSlop={8}>
-                    <Text style={styles.toastDismiss}>✕</Text>
-                  </Pressable>
-                </View>
-              )}
-            </View>
-          ) : (
-            <View style={styles.emptyContent}>
-              <View style={styles.emptyIconCircle}>
-                <Text style={styles.emptyIconText}>⚡</Text>
+                    <Text
+                      style={[
+                        styles.feedbackText,
+                        feedback.tone === "error" && styles.feedbackTextError,
+                      ]}
+                    >
+                      {feedback.text}
+                    </Text>
+                    <Pressable onPress={() => setFeedback(null)} hitSlop={8}>
+                      <Text style={styles.feedbackDismiss}>✕</Text>
+                    </Pressable>
+                  </View>
+                )}
               </View>
-              <Text style={styles.emptyTitle}>Connect your Windows PC</Text>
-              <Text style={styles.emptySubtitle}>
-                Open Flick on your PC and scan the QR code to share copied text between your devices.
+            )}
+          </View>
+
+          {/* Clean Footer Bar */}
+          {pairedPeer && (
+            <View style={styles.footerBar}>
+              <Text style={styles.footerDevice} numberOfLines={1}>
+                {pairedPeer.deviceName} · Wi-Fi
               </Text>
 
               <Pressable
                 style={({ pressed }) => [
-                  styles.primaryButton,
-                  styles.fullWidthButton,
-                  pressed && styles.primaryButtonPressed,
+                  styles.switchPcButton,
+                  pressed && styles.switchPcButtonPressed,
                 ]}
                 onPress={handleOpenScanner}
               >
-                <Text style={styles.primaryButtonLabel}>Scan PC QR Code</Text>
+                <Text style={styles.switchPcLabel}>Switch PC</Text>
               </Pressable>
-
-              {feedback && (
-                <View
-                  style={[
-                    styles.toast,
-                    styles.fullWidthToast,
-                    feedback.tone === "error"
-                      ? styles.toastError
-                      : styles.toastInfo,
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.toastText,
-                      feedback.tone === "error" && styles.toastTextError,
-                    ]}
-                  >
-                    {feedback.text}
-                  </Text>
-                  <Pressable onPress={() => setFeedback(null)} hitSlop={8}>
-                    <Text style={styles.toastDismiss}>✕</Text>
-                  </Pressable>
-                </View>
-              )}
             </View>
           )}
         </View>
-
-        {/* Simple Auto-Sync Row */}
-        {pairedPeer && (
-          <View style={styles.syncRow}>
-            <View style={styles.syncCopy}>
-              <Text style={styles.syncTitle}>Auto-Sync</Text>
-              <Text style={styles.syncSubtitle}>
-                {autoSync
-                  ? "Sync copied text automatically"
-                  : "Paused — tap to turn back on"}
-              </Text>
-            </View>
-            <Switch
-              value={autoSync}
-              onValueChange={(nextValue) => {
-                void handleToggleAutoSync(nextValue);
-              }}
-              trackColor={{ false: "#D6D3D1", true: VIOLET_SOFT }}
-              thumbColor={autoSync ? VIOLET : "#A8A29E"}
-            />
-          </View>
-        )}
-
-        {/* Subtle Footer Action */}
-        {pairedPeer && (
-          <View style={styles.footer}>
-            <Pressable
-              style={({ pressed }) => [
-                styles.footerLinkButton,
-                pressed && styles.footerLinkPressed,
-              ]}
-              onPress={handleOpenScanner}
-            >
-              <Text style={styles.footerLinkText}>Switch PC / Scan new QR</Text>
-            </Pressable>
-            <Text style={styles.footerMeta}>
-              {pairedPeer.deviceName} · Wi-Fi
-            </Text>
-          </View>
-        )}
       </ScrollView>
 
       {/* Full-Screen QR Scanner Modal */}
@@ -586,7 +653,7 @@ export default function App() {
         onRequestClose={handleCloseScanner}
       >
         <SafeAreaView style={styles.scannerRoot}>
-          <StatusBar barStyle="light-content" backgroundColor={CHARCOAL} />
+          <StatusBar barStyle="light-content" backgroundColor={INK} />
 
           <View style={styles.scannerTopBar}>
             <View style={styles.scannerHeaderCopy}>
@@ -595,7 +662,13 @@ export default function App() {
                 Keep both devices on the same Wi-Fi
               </Text>
             </View>
-            <Pressable style={styles.closeButton} onPress={handleCloseScanner}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.closeButton,
+                pressed && styles.closeButtonPressed,
+              ]}
+              onPress={handleCloseScanner}
+            >
               <Text style={styles.closeButtonText}>Close</Text>
             </Pressable>
           </View>
@@ -636,7 +709,10 @@ export default function App() {
                 <Text style={styles.overlayErrorTitle}>Couldn't connect</Text>
                 <Text style={styles.overlayBody}>{pairingPhase.message}</Text>
                 <Pressable
-                  style={styles.retryButton}
+                  style={({ pressed }) => [
+                    styles.retryButton,
+                    pressed && styles.primaryButtonPressed,
+                  ]}
                   onPress={handleRetryScan}
                 >
                   <Text style={styles.retryButtonText}>Scan Again</Text>
@@ -653,21 +729,28 @@ export default function App() {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
+    backgroundColor: VIOLET,
+  },
+  scrollView: {
+    flex: 1,
     backgroundColor: PAPER,
   },
-  container: {
+  scrollContent: {
     flexGrow: 1,
-    paddingHorizontal: 20,
-    paddingTop: Platform.OS === "android" ? 16 : 8,
-    paddingBottom: 32,
-    gap: 16,
   },
-  header: {
+  heroBand: {
+    backgroundColor: VIOLET,
+    paddingHorizontal: 20,
+    paddingTop: Platform.OS === "android" ? 16 : 10,
+    paddingBottom: 28,
+    borderBottomWidth: 1,
+    borderBottomColor: VIOLET_DEEP,
+  },
+  heroTopBar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 12,
-    paddingVertical: 4,
   },
   brandRow: {
     flexDirection: "row",
@@ -675,60 +758,53 @@ const styles = StyleSheet.create({
     gap: 10,
     flexShrink: 1,
   },
-  brandIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
-    backgroundColor: VIOLET,
+  brandMark: {
+    width: 32,
+    height: 32,
+    borderRadius: 6,
+    backgroundColor: "rgba(255, 255, 255, 0.16)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.28)",
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: VIOLET,
-    shadowOpacity: 0.22,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 2,
   },
-  brandIconText: {
-    fontSize: 18,
+  brandMarkIcon: {
+    fontSize: 15,
     color: "#FFFFFF",
   },
   brandName: {
-    fontSize: 22,
+    fontSize: 18,
     fontWeight: "800",
-    color: CHARCOAL,
-    letterSpacing: -0.5,
+    color: "#FFFFFF",
+    letterSpacing: -0.3,
   },
-  statusPill: {
+  heroBadge: {
     flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    backgroundColor: "rgba(20, 20, 22, 0.22)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.24)",
   },
-  statusPillConnected: {
-    backgroundColor: MINT_SOFT,
-  },
-  statusPillConnecting: {
-    backgroundColor: VIOLET_SOFT,
-  },
-  statusPillPaused: {
-    backgroundColor: AMBER_SOFT,
-  },
-  statusPillNeutral: {
-    backgroundColor: STONE_SOFT,
+  heroBadgeText: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#FFFFFF",
   },
   statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 999,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   statusDotConnected: {
-    backgroundColor: MINT_DOT,
+    backgroundColor: EMERALD_DOT,
   },
-  statusDotConnecting: {
-    backgroundColor: VIOLET,
+  statusDotSearching: {
+    backgroundColor: "#C4B5FD",
   },
   statusDotPaused: {
     backgroundColor: AMBER_DOT,
@@ -736,202 +812,226 @@ const styles = StyleSheet.create({
   statusDotNeutral: {
     backgroundColor: STONE_DOT,
   },
-  statusText: {
-    fontSize: 12,
+  heroHeadlineWrap: {
+    marginTop: 22,
+    gap: 6,
+  },
+  heroHeadline: {
+    fontSize: 28,
     fontWeight: "700",
+    lineHeight: 34,
+    color: "#FFFFFF",
+    transform: [{ rotate: "-1.5deg" }],
   },
-  statusTextConnected: {
-    color: MINT_INK,
+  heroHeadlineHand: {
+    fontFamily: "Caveat-Bold",
+    fontWeight: "normal",
+    fontSize: 38,
+    lineHeight: 42,
+    letterSpacing: 0.2,
   },
-  statusTextConnecting: {
-    color: VIOLET_INK,
+  heroSubline: {
+    fontSize: 12,
+    fontWeight: "500",
+    color: "rgba(255, 255, 255, 0.78)",
+    letterSpacing: 0.2,
   },
-  statusTextPaused: {
-    color: AMBER_INK,
+  body: {
+    flex: 1,
+    backgroundColor: PAPER,
+    paddingHorizontal: 20,
+    paddingTop: 20,
+    paddingBottom: 32,
+    gap: 16,
   },
-  statusTextNeutral: {
-    color: INK_MUTED,
-  },
-  noticeCard: {
+  noticeBar: {
     backgroundColor: VIOLET_SOFT,
-    borderRadius: 16,
-    paddingHorizontal: 16,
+    borderWidth: 1,
+    borderColor: "#DDD6FE",
+    borderRadius: 8,
+    paddingHorizontal: 14,
     paddingVertical: 12,
     gap: 2,
   },
   noticeTitle: {
     fontSize: 13,
     fontWeight: "700",
-    color: VIOLET_INK,
+    color: VIOLET_DEEP,
   },
   noticeBody: {
     fontSize: 12,
-    color: CHARCOAL,
+    color: INK,
     lineHeight: 17,
   },
-  mainCard: {
+  panel: {
     backgroundColor: SURFACE,
-    borderRadius: 24,
+    borderRadius: 10,
     borderWidth: 1,
-    borderColor: BORDER_HAIRLINE,
-    padding: 24,
-    shadowColor: "#18181B",
-    shadowOpacity: 0.05,
-    shadowRadius: 14,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 2,
+    borderColor: HAIRLINE,
+    overflow: "hidden",
+  },
+  panelSection: {
+    padding: 20,
+    gap: 18,
   },
   loadingState: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 10,
-    paddingVertical: 20,
+    paddingVertical: 32,
+    paddingHorizontal: 20,
   },
   loadingText: {
     fontSize: 14,
     color: INK_MUTED,
     fontWeight: "500",
   },
-  pairedContent: {
-    gap: 20,
+  peerHeaderRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 12,
   },
-  peerHeader: {
-    gap: 4,
+  peerHeaderCopy: {
+    flex: 1,
+    gap: 3,
   },
   eyebrow: {
     fontSize: 11,
     fontWeight: "700",
-    letterSpacing: 1.1,
-    color: INK_MUTED,
+    letterSpacing: 1,
+  },
+  eyebrowConnected: {
+    color: EMERALD_INK,
+  },
+  eyebrowSearching: {
+    color: VIOLET_DEEP,
+  },
+  eyebrowPaused: {
+    color: AMBER_INK,
   },
   peerName: {
-    fontSize: 28,
+    fontSize: 26,
     fontWeight: "800",
-    color: CHARCOAL,
-    letterSpacing: -0.6,
+    color: INK,
+    letterSpacing: -0.5,
+  },
+  inlineStatusBadge: {
+    flexShrink: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    backgroundColor: STONE_SOFT,
+    marginTop: 2,
+  },
+  inlineStatusConnected: {
+    backgroundColor: EMERALD_SOFT,
+    borderColor: EMERALD_BORDER,
+  },
+  inlineStatusSearching: {
+    backgroundColor: VIOLET_SOFT,
+    borderColor: "#DDD6FE",
+  },
+  inlineStatusPaused: {
+    backgroundColor: AMBER_SOFT,
+    borderColor: AMBER_BORDER,
+  },
+  inlineStatusText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: INK_MUTED,
+  },
+  inlineStatusTextConnected: {
+    color: EMERALD_INK,
+  },
+  inlineStatusTextSearching: {
+    color: VIOLET_DEEP,
+  },
+  inlineStatusTextPaused: {
+    color: AMBER_INK,
   },
   actionBlock: {
-    gap: 10,
+    gap: 8,
   },
   primaryButton: {
-    backgroundColor: VIOLET,
-    borderRadius: 16,
-    paddingVertical: 16,
-    paddingHorizontal: 20,
+    backgroundColor: INK,
+    borderRadius: 8,
+    paddingVertical: 15,
+    paddingHorizontal: 18,
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: VIOLET,
-    shadowOpacity: 0.25,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 3,
   },
   primaryButtonPressed: {
-    opacity: 0.9,
-    transform: [{ scale: 0.985 }],
+    opacity: 0.86,
   },
   primaryButtonLabel: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: "700",
     color: "#FFFFFF",
-    letterSpacing: -0.2,
+    letterSpacing: -0.1,
   },
   helperText: {
     fontSize: 13,
     color: INK_MUTED,
-    textAlign: "center",
     lineHeight: 18,
   },
-  toast: {
+  feedbackBanner: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 10,
-    borderRadius: 12,
-    paddingHorizontal: 14,
+    borderRadius: 6,
+    borderWidth: 1,
+    paddingHorizontal: 12,
     paddingVertical: 10,
   },
-  toastSuccess: {
-    backgroundColor: MINT_SOFT,
+  feedbackSuccess: {
+    backgroundColor: EMERALD_SOFT,
+    borderColor: EMERALD_BORDER,
   },
-  toastError: {
+  feedbackError: {
     backgroundColor: DANGER_SOFT,
+    borderColor: DANGER_BORDER,
   },
-  toastInfo: {
+  feedbackInfo: {
     backgroundColor: STONE_SOFT,
+    borderColor: HAIRLINE,
   },
-  toastText: {
+  feedbackText: {
     flex: 1,
     fontSize: 13,
     fontWeight: "600",
-    color: CHARCOAL,
+    color: INK,
     lineHeight: 18,
   },
-  toastTextSuccess: {
-    color: MINT_INK,
+  feedbackTextSuccess: {
+    color: EMERALD_INK,
   },
-  toastTextError: {
+  feedbackTextError: {
     color: DANGER_INK,
   },
-  toastDismiss: {
+  feedbackDismiss: {
     fontSize: 13,
     fontWeight: "700",
     color: INK_MUTED,
   },
-  emptyContent: {
-    alignItems: "center",
-    paddingVertical: 12,
-    gap: 12,
-  },
-  emptyIconCircle: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: VIOLET_SOFT,
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 4,
-  },
-  emptyIconText: {
-    fontSize: 26,
-  },
-  emptyTitle: {
-    fontSize: 22,
-    fontWeight: "800",
-    color: CHARCOAL,
-    textAlign: "center",
-    letterSpacing: -0.4,
-  },
-  emptySubtitle: {
-    fontSize: 14,
-    color: INK_MUTED,
-    textAlign: "center",
-    lineHeight: 20,
-    marginBottom: 6,
-  },
-  fullWidthButton: {
-    alignSelf: "stretch",
-  },
-  fullWidthToast: {
-    alignSelf: "stretch",
+  divider: {
+    height: 1,
+    backgroundColor: HAIRLINE,
   },
   syncRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 12,
-    backgroundColor: SURFACE,
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: BORDER_HAIRLINE,
     paddingHorizontal: 20,
     paddingVertical: 16,
-    shadowColor: "#18181B",
-    shadowOpacity: 0.03,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 1,
   },
   syncCopy: {
     flex: 1,
@@ -940,37 +1040,81 @@ const styles = StyleSheet.create({
   syncTitle: {
     fontSize: 15,
     fontWeight: "700",
-    color: CHARCOAL,
+    color: INK,
   },
   syncSubtitle: {
     fontSize: 13,
     color: INK_MUTED,
   },
-  footer: {
-    alignItems: "center",
-    paddingTop: 8,
-    gap: 6,
+  emptySection: {
+    padding: 22,
+    gap: 10,
   },
-  footerLinkButton: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 999,
-  },
-  footerLinkPressed: {
-    backgroundColor: STONE_SOFT,
-  },
-  footerLinkText: {
-    fontSize: 14,
-    fontWeight: "600",
+  emptyKicker: {
+    fontSize: 16,
+    fontWeight: "700",
     color: VIOLET,
   },
-  footerMeta: {
-    fontSize: 12,
+  emptyKickerHand: {
+    fontFamily: "Caveat-SemiBold",
+    fontWeight: "normal",
+    fontSize: 24,
+    lineHeight: 26,
+  },
+  emptyTitle: {
+    fontSize: 22,
+    fontWeight: "800",
+    color: INK,
+    letterSpacing: -0.4,
+  },
+  emptySubtitle: {
+    fontSize: 14,
     color: INK_MUTED,
+    lineHeight: 20,
+    marginBottom: 8,
+  },
+  fullWidthButton: {
+    alignSelf: "stretch",
+  },
+  fullWidthFeedback: {
+    alignSelf: "stretch",
+    marginTop: 4,
+  },
+  footerBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: HAIRLINE,
+  },
+  footerDevice: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: "500",
+    color: INK_MUTED,
+  },
+  switchPcButton: {
+    flexShrink: 0,
+    backgroundColor: SURFACE,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    borderRadius: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  switchPcButtonPressed: {
+    backgroundColor: STONE_SOFT,
+  },
+  switchPcLabel: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: INK,
   },
   scannerRoot: {
     flex: 1,
-    backgroundColor: CHARCOAL,
+    backgroundColor: INK,
   },
   scannerTopBar: {
     flexDirection: "row",
@@ -979,16 +1123,19 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingHorizontal: 20,
     paddingTop: Platform.OS === "android" ? 16 : 12,
-    paddingBottom: 16,
-    backgroundColor: CHARCOAL,
+    paddingBottom: 14,
+    backgroundColor: INK,
+    borderBottomWidth: 1,
+    borderBottomColor: "#27272A",
   },
   scannerHeaderCopy: {
     flex: 1,
   },
   scannerTitle: {
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: "800",
     color: PAPER,
+    letterSpacing: -0.3,
   },
   scannerSubtitle: {
     fontSize: 13,
@@ -998,9 +1145,14 @@ const styles = StyleSheet.create({
   closeButton: {
     flexShrink: 0,
     backgroundColor: "#27272A",
-    borderRadius: 999,
-    paddingHorizontal: 16,
+    borderWidth: 1,
+    borderColor: "#3F3F46",
+    borderRadius: 6,
+    paddingHorizontal: 14,
     paddingVertical: 8,
+  },
+  closeButtonPressed: {
+    opacity: 0.85,
   },
   closeButtonText: {
     fontSize: 13,
@@ -1010,8 +1162,6 @@ const styles = StyleSheet.create({
   cameraContainer: {
     flex: 1,
     overflow: "hidden",
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
     backgroundColor: "#000000",
   },
   reticleOverlay: {
@@ -1026,47 +1176,47 @@ const styles = StyleSheet.create({
   },
   corner: {
     position: "absolute",
-    width: 34,
-    height: 34,
+    width: 30,
+    height: 30,
     borderColor: VIOLET,
   },
   cornerTL: {
     top: 0,
     left: 0,
-    borderTopWidth: 4,
-    borderLeftWidth: 4,
-    borderTopLeftRadius: 14,
+    borderTopWidth: 3,
+    borderLeftWidth: 3,
+    borderTopLeftRadius: 4,
   },
   cornerTR: {
     top: 0,
     right: 0,
-    borderTopWidth: 4,
-    borderRightWidth: 4,
-    borderTopRightRadius: 14,
+    borderTopWidth: 3,
+    borderRightWidth: 3,
+    borderTopRightRadius: 4,
   },
   cornerBL: {
     bottom: 0,
     left: 0,
-    borderBottomWidth: 4,
-    borderLeftWidth: 4,
-    borderBottomLeftRadius: 14,
+    borderBottomWidth: 3,
+    borderLeftWidth: 3,
+    borderBottomLeftRadius: 4,
   },
   cornerBR: {
     bottom: 0,
     right: 0,
-    borderBottomWidth: 4,
-    borderRightWidth: 4,
-    borderBottomRightRadius: 14,
+    borderBottomWidth: 3,
+    borderRightWidth: 3,
+    borderBottomRightRadius: 4,
   },
   scannerOverlaySheet: {
     position: "absolute",
     left: 20,
     right: 20,
     bottom: 28,
-    backgroundColor: CHARCOAL,
+    backgroundColor: INK,
     borderWidth: 1,
     borderColor: "#3F3F46",
-    borderRadius: 20,
+    borderRadius: 10,
     padding: 20,
     alignItems: "center",
     gap: 8,
@@ -1092,8 +1242,8 @@ const styles = StyleSheet.create({
   retryButton: {
     marginTop: 6,
     backgroundColor: VIOLET,
-    borderRadius: 999,
-    paddingHorizontal: 22,
+    borderRadius: 8,
+    paddingHorizontal: 20,
     paddingVertical: 10,
   },
   retryButtonText: {

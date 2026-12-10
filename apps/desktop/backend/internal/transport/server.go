@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -436,6 +437,11 @@ var wsUpgrader = websocket.Upgrader{
 func (s *AppState) handleWS(w http.ResponseWriter, r *http.Request) {
 	peer, ok := s.verifiedPeerFromRequest(r)
 	if !ok {
+		certCount := 0
+		if r.TLS != nil {
+			certCount = len(r.TLS.PeerCertificates)
+		}
+		log.Printf("flickd: /ws rejected from %s (peerCerts=%d)", r.RemoteAddr, certCount)
 		writeJSON(w, http.StatusForbidden, errorBody{
 			Error: "mTLS client certificate required for Control Lane",
 		})
@@ -444,8 +450,10 @@ func (s *AppState) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
+		log.Printf("flickd: /ws upgrade failed for %s: %v", peer.DeviceName, err)
 		return
 	}
+	log.Printf("flickd: /ws connected peer=%s (%s)", peer.DeviceName, r.RemoteAddr)
 	s.serveControlSocket(conn, peer)
 }
 

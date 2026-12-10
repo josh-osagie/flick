@@ -395,10 +395,35 @@ func (s *PeerTrustStore) PrimaryPeer() *protocol.PairedPeer {
 	return &p
 }
 
+// ClientCAPool returns an x509.CertPool containing all currently paired peer
+// certificates so TLS 1.3 CertificateRequest advertises their exact Subject DNs
+// (required for Android Conscrypt KeyManagerFactory to select self-signed client certs).
+func (s *PeerTrustStore) ClientCAPool() *x509.CertPool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if len(s.peers) == 0 {
+		return nil
+	}
+	pool := x509.NewCertPool()
+	added := false
+	for _, entry := range s.peers {
+		if pool.AppendCertsFromPEM([]byte(entry.CertPEM)) {
+			added = true
+		}
+	}
+	if !added {
+		return nil
+	}
+	return pool
+}
+
 // BuildServerTLSConfig returns a TLS 1.3 server configuration backed by the desktop's
-// Ed25519 self-signed certificate.
+// ECDSA P-256 self-signed certificate.
 //
-// It uses tls.RequestClientCert together with VerifyPeerCertificate so that:
+// It uses GetConfigForClient + tls.RequestClientCert together with VerifyPeerCertificate so that:
+//   - Paired Android peers receive their own Subject DN in TLS CertificateRequest (ClientCAs)
+//     and automatically present their AndroidKeyStore client certificate on /ws and /upload.
 //   - Clients presenting NO certificate can complete server-authenticated TLS 1.3 for
 //     one-time POST /pair (gated by a single-use pairing token), while /ws and /upload
 //     reject them with HTTP 403.
@@ -411,20 +436,29 @@ func BuildServerTLSConfig(identity *DeviceIdentity, trustStore *PeerTrustStore) 
 		return nil, fmt.Errorf("failed to load desktop TLS certificate/key: %w", err)
 	}
 
-	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cert},
-		ClientAuth:   tls.RequestClientCert,
-		NextProtos:   []string{"http/1.1"},
-		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
+	makeConfig := func() *tls.Config {
+		return &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+			ClientAuth:   tls.RequestClientCert,
+			ClientCAs:    trustStore.ClientCAPool(),
+			NextProtos:   []string{"http/1.1"},
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return nil
+				}
+				fp := ComputeCertFingerprint(rawCerts[0])
+				if !trustStore.IsFingerprintTrusted(fp) {
+					return ErrUntrustedPeerCert
+				}
 				return nil
-			}
-			fp := ComputeCertFingerprint(rawCerts[0])
-			if !trustStore.IsFingerprintTrusted(fp) {
-				return ErrUntrustedPeerCert
-			}
-			return nil
-		},
-	}, nil
+			},
+		}
+	}
+
+	base := makeConfig()
+	base.GetConfigForClient = func(_ *tls.ClientHelloInfo) (*tls.Config, error) {
+		return makeConfig(), nil
+	}
+	return base, nil
 }

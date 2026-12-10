@@ -86,6 +86,7 @@ class FlickNativeModule : Module() {
                 status.latencyMs?.let { put("latencyMs", it.toDouble()) }
                 status.host?.let { put("host", it) }
                 status.peerName?.let { put("peerName", it) }
+                status.lastError?.let { put("lastError", it) }
             }
         }
 

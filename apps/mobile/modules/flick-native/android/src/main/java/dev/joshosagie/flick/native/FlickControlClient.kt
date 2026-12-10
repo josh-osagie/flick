@@ -30,6 +30,7 @@ data class SessionStatus(
     val latencyMs: Long? = null,
     val host: String? = null,
     val peerName: String? = null,
+    val lastError: String? = null,
 )
 
 /**
@@ -91,6 +92,9 @@ class FlickControlClient(
 
     @Volatile
     private var activePeerName: String? = null
+
+    @Volatile
+    private var lastError: String? = null
 
     @Volatile
     private var activeSocket: WebSocket? = null
@@ -169,6 +173,7 @@ class FlickControlClient(
             closeActiveSocketLocked(normal = true)
             connected = false
             latencyMs = null
+            lastError = null
         }
     }
 
@@ -200,6 +205,7 @@ class FlickControlClient(
             latencyMs = if (connected) latencyMs else null,
             host = hostDisplay,
             peerName = activePeerName ?: peer?.deviceName,
+            lastError = if (connected) null else lastError,
         )
     }
 
@@ -268,7 +274,8 @@ class FlickControlClient(
 
         val (sslContext, trustManager) = try {
             pairingClient.buildMtlsSslContext(peer)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastError = "TLS setup failed: ${e.message ?: e.javaClass.simpleName}"
             scheduleNextBackoffLocked()
             return
         }
@@ -345,6 +352,7 @@ class FlickControlClient(
                         return@execute
                     }
                     connected = true
+                    lastError = null
                     backoffIndex = 0
                     activeHost = endpoint.host
                     activePort = endpoint.port
@@ -370,6 +378,12 @@ class FlickControlClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val detail = when {
+                    response != null -> "HTTP ${response.code}: ${response.message}"
+                    !t.message.isNullOrBlank() -> "${t.javaClass.simpleName}: ${t.message}"
+                    else -> t.javaClass.simpleName
+                }
+                lastError = detail
                 if (!opened.get() && fallbackToDiscoveryOnFailure) {
                     scheduler.execute {
                         if (currentGen != generation || !shouldRun) return@execute

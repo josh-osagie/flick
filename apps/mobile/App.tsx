@@ -320,7 +320,9 @@ export default function App() {
     if (sessionStatus.status !== "connected") {
       setFeedback({
         tone: "info",
-        text: `Still connecting to ${pairedPeer.deviceName}… Check that both devices are on the same Wi-Fi.`,
+        text: sessionStatus.lastError
+          ? `Still connecting to ${pairedPeer.deviceName} (${sessionStatus.lastError}).`
+          : `Still connecting to ${pairedPeer.deviceName}… Check that both devices are on the same Wi-Fi.`,
       });
       if (isFlickNativeAvailable()) {
         void connectToPairedPeer();

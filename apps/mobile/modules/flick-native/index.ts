@@ -16,6 +16,7 @@ export interface SessionStatus {
   latencyMs?: number;
   host?: string;
   peerName?: string;
+  lastError?: string;
 }
 
 interface FlickNativeModuleSpec {

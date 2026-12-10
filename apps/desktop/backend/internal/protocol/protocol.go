@@ -14,8 +14,10 @@ const (
 	DefaultLANPort      = 41731
 	DefaultUIPort       = 41732
 	MDNSServiceType     = "_flick._tcp.local."
-	InlineImageMaxBytes = 2 * 1024 * 1024   // 2 MB
-	MaxFileBytes        = 500 * 1024 * 1024 // 500 MB
+	InlineImageMaxBytes  = 2 * 1024 * 1024   // 2 MB
+	MaxInlineImageBytes  = InlineImageMaxBytes
+	MaxControlFrameBytes = 4 * 1024 * 1024   // 4 MB (accommodates base64 of 2 MB image + JSON overhead)
+	MaxFileBytes         = 500 * 1024 * 1024 // 500 MB
 	EchoSuppressionTTL  = 3 * time.Second
 	PairingTokenTTLMs   = 5 * 60 * 1000 // 5 minutes
 )
@@ -94,11 +96,12 @@ type ControlFrame struct {
 	SentAtMs     int64  `json:"sentAtMs,omitempty"`
 	ReceivedAtMs int64  `json:"receivedAtMs,omitempty"`
 
-	// clip_text / clip_image_inline / file_offer / file_ack / transfer_*
+	// clip_text / clip_image / clip_image_inline / file_offer / file_ack / transfer_*
 	ID                  string `json:"id,omitempty"`
 	OriginDeviceID      string `json:"originDeviceId,omitempty"`
 	Text                string `json:"text,omitempty"`
 	MimeType            string `json:"mimeType,omitempty"`
+	DataBase64          string `json:"dataBase64,omitempty"`
 	Base64              string `json:"base64,omitempty"`
 	Width               int    `json:"width,omitempty"`
 	Height              int    `json:"height,omitempty"`
@@ -147,13 +150,24 @@ type PeerConnectionState struct {
 	LANAddress string      `json:"lanAddress"`
 }
 
+type ActiveTransfer struct {
+	ID               string  `json:"id"`
+	Direction        string  `json:"direction"`
+	Label            string  `json:"label"`
+	Progress         float64 `json:"progress"`
+	SpeedBytesPerSec float64 `json:"speedBytesPerSec"`
+	BytesTransferred int64   `json:"bytesTransferred"`
+	TotalBytes       int64   `json:"totalBytes"`
+}
+
 type DesktopSnapshot struct {
-	Connection PeerConnectionState   `json:"connection"`
-	Paused     bool                  `json:"paused"`
-	SaveDir    string                `json:"saveDir"`
-	LANIP      string                `json:"lanIp"`
-	LANPort    int                   `json:"lanPort"`
-	History    []TransferHistoryItem `json:"history"`
+	Connection     PeerConnectionState   `json:"connection"`
+	Paused         bool                  `json:"paused"`
+	SaveDir        string                `json:"saveDir"`
+	LANIP          string                `json:"lanIp"`
+	LANPort        int                   `json:"lanPort"`
+	History        []TransferHistoryItem `json:"history"`
+	ActiveTransfer *ActiveTransfer       `json:"activeTransfer,omitempty"`
 }
 
 // EchoGuard prevents infinite bidirectional clipboard ping-pong loops by remembering

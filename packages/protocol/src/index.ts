@@ -4,6 +4,7 @@ export const PROTOCOL_VERSION = 1 as const;
 export const MDNS_SERVICE_TYPE = "_flick._tcp.local." as const;
 export const DEFAULT_LAN_PORT = 41731 as const;
 export const INLINE_IMAGE_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
+export const MAX_INLINE_IMAGE_BYTES = INLINE_IMAGE_MAX_BYTES;
 export const MAX_FILE_BYTES = 500 * 1024 * 1024; // 500 MB
 export const ECHO_SUPPRESSION_TTL_MS = 3_000;
 export const PAIRING_TOKEN_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -81,6 +82,17 @@ export const ControlFrameSchema = z.discriminatedUnion("type", [
     timestampMs: z.number().int().nonnegative(),
   }),
   z.object({
+    type: z.literal("clip_image"),
+    id: z.string(),
+    originDeviceId: z.string(),
+    mimeType: z.string().min(1),
+    fileName: z.string().min(1).optional(),
+    dataBase64: z.string(),
+    sizeBytes: z.number().int().nonnegative().max(MAX_INLINE_IMAGE_BYTES),
+    sha256: z.string(),
+    timestampMs: z.number().int().nonnegative(),
+  }),
+  z.object({
     type: z.literal("clip_image_inline"),
     id: z.string(),
     originDeviceId: z.string(),
@@ -124,6 +136,11 @@ export const ControlFrameSchema = z.discriminatedUnion("type", [
     elapsedMs: z.number().nonnegative(),
     sha256Verified: z.boolean(),
   }),
+  z.object({
+    type: z.literal("transfer_failed"),
+    id: z.string(),
+    reason: z.string().optional(),
+  }),
 ]);
 export type ControlFrame = z.infer<typeof ControlFrameSchema>;
 
@@ -140,6 +157,16 @@ export interface TransferHistoryItem {
   speedBytesPerSec?: number;
   copiedToClipboard: boolean;
   timestampMs: number;
+}
+
+export interface ActiveTransfer {
+  id: string;
+  direction: "incoming" | "outgoing";
+  label: string;
+  progress: number; // 0..1
+  speedBytesPerSec: number;
+  bytesTransferred: number;
+  totalBytes: number;
 }
 
 export interface PeerConnectionState {

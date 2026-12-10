@@ -5,6 +5,7 @@ import {
   copyHistoryItem,
   getDesktopSnapshot,
   sendClipboardText,
+  sendFileToPeer,
   setSyncPaused,
   subscribeDesktopSnapshots,
   type ActiveTransfer,
@@ -85,54 +86,21 @@ export function App() {
     flashPill(item);
   };
 
-  const simulateFileBeam = (file: File) => {
-    const id = crypto.randomUUID();
-    const totalBytes = Math.max(file.size, 1024 * 64);
-    const simulatedSpeed = 68_000_000; // 68 MB/s local Wi-Fi 6
-    const start = performance.now();
-
-    setActiveTransfer({
-      id,
-      direction: "outgoing",
-      label: `beaming ${file.name}…`,
-      progress: 0.15,
-      speedBytesPerSec: simulatedSpeed,
-      bytesTransferred: Math.floor(totalBytes * 0.15),
-      totalBytes,
-    });
-
-    const interval = window.setInterval(() => {
-      setActiveTransfer((cur) => {
-        if (!cur || cur.id !== id) return cur;
-        const nextProgress = Math.min(1, cur.progress + 0.28);
-        if (nextProgress >= 1) {
-          window.clearInterval(interval);
-          const elapsedMs = Math.max(12, Math.round(performance.now() - start));
-          const completed: TransferHistoryItem = {
-            id,
-            direction: "outgoing",
-            kind: file.type.startsWith("image/") ? "image" : "file",
-            peerName: snapshot?.connection.peer?.deviceName ?? "Android",
-            fileName: file.name,
-            sizeBytes: file.size,
-            elapsedMs,
-            speedBytesPerSec: simulatedSpeed,
-            copiedToClipboard: false,
-            timestampMs: Date.now(),
-          };
-          setSnapshot((prev) =>
-            prev ? { ...prev, history: [completed, ...prev.history] } : prev,
-          );
-          flashPill(completed);
-          return null;
-        }
-        return {
-          ...cur,
-          progress: nextProgress,
-          bytesTransferred: Math.floor(totalBytes * nextProgress),
-        };
+  const handleBeamFiles = async (files: File[]) => {
+    for (const file of files) {
+      const localId = crypto.randomUUID();
+      setActiveTransfer({
+        id: localId,
+        direction: "outgoing",
+        label: `beaming ${file.name}…`,
+        progress: 0,
+        speedBytesPerSec: 0,
+        bytesTransferred: 0,
+        totalBytes: file.size,
       });
-    }, 85);
+      await sendFileToPeer(file);
+      setActiveTransfer((cur) => (cur?.id === localId ? null : cur));
+    }
   };
 
   const handleCopy = async (item: TransferHistoryItem) => {
@@ -145,11 +113,13 @@ export function App() {
     document.getElementById("session")?.scrollIntoView({ behavior: "smooth" });
   };
 
+  const effectiveActiveTransfer = snapshot?.activeTransfer ?? activeTransfer;
+
   if (isPillWindow) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-transparent">
         <FloatingPill
-          activeTransfer={activeTransfer}
+          activeTransfer={effectiveActiveTransfer}
           latestEvent={latestPillEvent}
           paused={snapshot?.paused ?? false}
           onDismiss={() => setLatestPillEvent(null)}
@@ -173,7 +143,7 @@ export function App() {
         draftText={draftText}
         onDraftTextChange={setDraftText}
         onSendText={() => void handleSendText()}
-        onBeamFile={simulateFileBeam}
+        onBeamFiles={(files) => void handleBeamFiles(files)}
         onTogglePause={() => void handleTogglePause()}
         onOpenPairing={() => setShowPairing(true)}
         onCopyItem={(item) => void handleCopy(item)}
@@ -183,7 +153,7 @@ export function App() {
       {/* Wispr-style ambient Floating Pill */}
       <div className="fixed inset-x-0 bottom-5 z-40">
         <FloatingPill
-          activeTransfer={activeTransfer}
+          activeTransfer={effectiveActiveTransfer}
           latestEvent={latestPillEvent}
           paused={snapshot?.paused ?? false}
           onDismiss={() => setLatestPillEvent(null)}

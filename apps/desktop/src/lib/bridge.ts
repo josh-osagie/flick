@@ -1,20 +1,13 @@
 import {
   DEFAULT_LAN_PORT,
   PROTOCOL_VERSION,
+  type ActiveTransfer,
   type PeerConnectionState,
   type QrPairingPayload,
   type TransferHistoryItem,
 } from "@flick/protocol";
 
-export interface ActiveTransfer {
-  id: string;
-  direction: "incoming" | "outgoing";
-  label: string;
-  progress: number; // 0..1
-  speedBytesPerSec: number;
-  bytesTransferred: number;
-  totalBytes: number;
-}
+export type { ActiveTransfer };
 
 export interface DesktopSnapshot {
   connection: PeerConnectionState;
@@ -23,6 +16,7 @@ export interface DesktopSnapshot {
   lanIp: string;
   lanPort: number;
   history: TransferHistoryItem[];
+  activeTransfer?: ActiveTransfer | null;
 }
 
 const FLICKD_API_BASE = "http://127.0.0.1:41732/api";
@@ -182,6 +176,34 @@ export async function sendClipboardText(text: string): Promise<TransferHistoryIt
     copiedToClipboard: true,
     timestampMs: Date.now(),
   };
+}
+
+export interface StagedFileResponse {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export async function sendFileToPeer(file: File): Promise<StagedFileResponse | null> {
+  try {
+    const params = new URLSearchParams({
+      fileName: file.name,
+      mimeType: file.type || "application/octet-stream",
+    });
+    const res = await fetch(`${FLICKD_API_BASE}/send-file?${params.toString()}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+      },
+      body: file,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as StagedFileResponse;
+  } catch {
+    return null;
+  }
 }
 
 export async function copyHistoryItem(item: TransferHistoryItem): Promise<void> {

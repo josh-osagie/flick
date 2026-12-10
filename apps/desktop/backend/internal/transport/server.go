@@ -1,9 +1,11 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +35,29 @@ type errorBody struct {
 	Error string `json:"error"`
 }
 
+var errFileTooLarge = errors.New("file exceeds maximum allowed size")
+
+type stagedTransfer struct {
+	ID                  string
+	FileName            string
+	MimeType            string
+	SizeBytes           int64
+	SHA256              string
+	TempPath            string
+	Kind                string
+	AutoCopyToClipboard bool
+	CreatedAt           time.Time
+	DownloadStartedAt   time.Time
+}
+
+type stagedFileResponse struct {
+	ID        string `json:"id"`
+	FileName  string `json:"fileName"`
+	MimeType  string `json:"mimeType"`
+	SizeBytes int64  `json:"sizeBytes"`
+	SHA256    string `json:"sha256"`
+}
+
 type AppState struct {
 	DeviceID        string
 	DeviceName      string
@@ -42,21 +68,26 @@ type AppState struct {
 	LANIP           string
 	LANPort         int
 	SaveDir         string
-	PingInitialWait time.Duration
-	PingInterval    time.Duration
-	MaxUploadBytes  int64
-	Clipboard       clipboard.Engine
-	RevealFile      func(path string) error
-	Logger          *slog.Logger
+	PingInitialWait   time.Duration
+	PingInterval      time.Duration
+	ProgressThrottle  time.Duration
+	StagedTransferTTL time.Duration
+	MaxUploadBytes    int64
+	Clipboard         clipboard.Engine
+	RevealFile        func(path string) error
+	Logger            *slog.Logger
 
-	mu          sync.RWMutex
-	uploadMu    sync.Mutex
-	paused      bool
-	pairedPeer  *protocol.PairedPeer
-	latencyMs   *int64
-	history     []protocol.TransferHistoryItem
-	echoGuard   *protocol.EchoGuard
-	activeConns atomic.Int64
+	mu              sync.RWMutex
+	uploadMu        sync.Mutex
+	stagingMu       sync.Mutex
+	stagedTransfers map[string]*stagedTransfer
+	paused          bool
+	pairedPeer     *protocol.PairedPeer
+	latencyMs      *int64
+	history        []protocol.TransferHistoryItem
+	activeTransfer *protocol.ActiveTransfer
+	echoGuard      *protocol.EchoGuard
+	activeConns    atomic.Int64
 
 	subMu       sync.Mutex
 	subscribers map[chan string]struct{}
@@ -100,17 +131,19 @@ func NewAppState(lanIP string, lanPort int, configDir, saveDir string) (*AppStat
 		LANIP:           lanIP,
 		LANPort:         lanPort,
 		SaveDir:         saveDir,
-		PingInitialWait: 250 * time.Millisecond,
-		PingInterval:    15 * time.Second,
-		MaxUploadBytes:  protocol.MaxFileBytes,
-		Clipboard:       clipboard.New(),
-		RevealFile:      defaultRevealFile,
-		Logger:          slog.Default(),
-		pairedPeer:      trustStore.PrimaryPeer(),
-		history:         make([]protocol.TransferHistoryItem, 0),
-		echoGuard:       protocol.NewEchoGuard(protocol.EchoSuppressionTTL),
-		subscribers:     make(map[chan string]struct{}),
-		uiSubscribers:   make(map[chan []byte]struct{}),
+		PingInitialWait:   250 * time.Millisecond,
+		PingInterval:      15 * time.Second,
+		StagedTransferTTL: 15 * time.Minute,
+		MaxUploadBytes:    protocol.MaxFileBytes,
+		Clipboard:         clipboard.New(),
+		RevealFile:        defaultRevealFile,
+		Logger:            slog.Default(),
+		pairedPeer:        trustStore.PrimaryPeer(),
+		history:           make([]protocol.TransferHistoryItem, 0),
+		stagedTransfers:   make(map[string]*stagedTransfer),
+		echoGuard:         protocol.NewEchoGuard(protocol.EchoSuppressionTTL),
+		subscribers:       make(map[chan string]struct{}),
+		uiSubscribers:     make(map[chan []byte]struct{}),
 	}, nil
 }
 
@@ -155,6 +188,11 @@ func (s *AppState) Snapshot() protocol.DesktopSnapshot {
 	}
 	historyCopy := make([]protocol.TransferHistoryItem, len(s.history))
 	copy(historyCopy, s.history)
+	var activeCopy *protocol.ActiveTransfer
+	if s.activeTransfer != nil {
+		t := *s.activeTransfer
+		activeCopy = &t
+	}
 	s.mu.RUnlock()
 
 	connected := s.activeConns.Load() > 0
@@ -175,11 +213,12 @@ func (s *AppState) Snapshot() protocol.DesktopSnapshot {
 			LatencyMs:  latencyCopy,
 			LANAddress: fmt.Sprintf("%s:%d", s.LANIP, s.LANPort),
 		},
-		Paused:  paused,
-		SaveDir: s.SaveDir,
-		LANIP:   s.LANIP,
-		LANPort: s.LANPort,
-		History: historyCopy,
+		Paused:         paused,
+		SaveDir:        s.SaveDir,
+		LANIP:          s.LANIP,
+		LANPort:        s.LANPort,
+		History:        historyCopy,
+		ActiveTransfer: activeCopy,
 	}
 }
 
@@ -272,11 +311,45 @@ func (s *AppState) IsPaused() bool {
 }
 
 // HandleLocalClipboardChange processes an OS clipboard update event.
-// Sensitive items, empty text, paused state, and EchoGuard-suppressed hashes are never synced.
+// Sensitive items, empty payloads, paused state, and EchoGuard-suppressed hashes are never synced.
 func (s *AppState) HandleLocalClipboardChange(ev clipboard.Event) (protocol.TransferHistoryItem, bool) {
 	if ev.IsSensitive {
 		s.logger("clipboard").Debug("skipped sensitive clipboard item")
 		return protocol.TransferHistoryItem{}, false
+	}
+	if len(ev.ImagePNG) > 0 {
+		if s.IsPaused() {
+			s.logger("clipboard").Debug("skipped local clipboard image while paused")
+			return protocol.TransferHistoryItem{}, false
+		}
+		hash := protocol.SHA256Hex(ev.ImagePNG)
+		if s.echoGuard.ShouldSuppress(hash) {
+			return protocol.TransferHistoryItem{}, false
+		}
+		if int64(len(ev.ImagePNG)) > protocol.MaxInlineImageBytes {
+			fileName := fmt.Sprintf("screenshot-%d.png", protocol.NowMs())
+			staged, err := s.stageOutgoingFile(bytes.NewReader(ev.ImagePNG), fileName, "image/png", true)
+			if err != nil {
+				s.logger("clipboard").Warn("failed to stage oversized clipboard image for bulk data lane",
+					"size_bytes", len(ev.ImagePNG),
+					"err", err,
+				)
+				return protocol.TransferHistoryItem{}, false
+			}
+			s.logger("clipboard").Info("staged oversized clipboard image for bulk data lane",
+				"transfer_id", staged.ID,
+				"file", staged.FileName,
+				"size_bytes", staged.SizeBytes,
+			)
+			return protocol.TransferHistoryItem{}, false
+		}
+		item := s.SendImage(ev.ImagePNG, "image/png", "")
+		s.logger("clipboard").Info("synced local clipboard image",
+			"transfer_id", item.ID,
+			"file", item.FileName,
+			"size_bytes", item.SizeBytes,
+		)
+		return item, true
 	}
 	if ev.Text == "" {
 		return protocol.TransferHistoryItem{}, false
@@ -363,12 +436,75 @@ func (s *AppState) SendText(text string) protocol.TransferHistoryItem {
 	return item
 }
 
+func (s *AppState) SendImage(imgBytes []byte, mimeType, fileName string) protocol.TransferHistoryItem {
+	id := protocol.NewUUID()
+	hash := protocol.SHA256Hex(imgBytes)
+	ts := protocol.NowMs()
+
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "image/png"
+	}
+	if strings.TrimSpace(fileName) == "" {
+		fileName = fmt.Sprintf("screenshot-%d%s", ts, extensionForImageMime(mimeType))
+	}
+
+	frame := protocol.ControlFrame{
+		Type:           "clip_image",
+		ID:             id,
+		OriginDeviceID: s.DeviceID,
+		MimeType:       mimeType,
+		FileName:       fileName,
+		DataBase64:     base64.StdEncoding.EncodeToString(imgBytes),
+		SizeBytes:      int64(len(imgBytes)),
+		SHA256:         hash,
+		TimestampMs:    ts,
+	}
+	if raw, err := json.Marshal(frame); err == nil {
+		s.BroadcastOutbound(string(raw))
+	}
+
+	s.mu.RLock()
+	peerName := "Android"
+	if s.pairedPeer != nil && s.pairedPeer.DeviceName != "" {
+		peerName = s.pairedPeer.DeviceName
+	}
+	s.mu.RUnlock()
+
+	item := protocol.TransferHistoryItem{
+		ID:                id,
+		Direction:         "outgoing",
+		Kind:              "image",
+		PeerName:          peerName,
+		FileName:          fileName,
+		SizeBytes:         int64(len(imgBytes)),
+		ElapsedMs:         4,
+		CopiedToClipboard: true,
+		TimestampMs:       ts,
+	}
+	s.prependHistory(item)
+	return item
+}
+
+func extensionForImageMime(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	default:
+		return ".png"
+	}
+}
+
 // LANHandler returns the HTTP handler for the mTLS LAN server (port 41731).
 func (s *AppState) LANHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /pair", s.handlePair)
 	mux.HandleFunc("GET /ws", s.handleWS)
 	mux.HandleFunc("PUT /upload/{fileName}", s.handleUpload)
+	mux.HandleFunc("GET /download/{id}", s.handleDownload)
 	return mux
 }
 
@@ -380,6 +516,7 @@ func (s *AppState) UIHandler() http.Handler {
 	mux.HandleFunc("POST /api/pairing-qr", s.handleAPIPairingQR)
 	mux.HandleFunc("POST /api/pause", s.handleAPIPause)
 	mux.HandleFunc("POST /api/send-text", s.handleAPISendText)
+	mux.HandleFunc("POST /api/send-file", s.handleAPISendFile)
 	mux.HandleFunc("POST /api/copy", s.handleAPICopy)
 	mux.HandleFunc("POST /api/reveal", s.handleAPIReveal)
 	return withLocalCORS(mux)
@@ -559,6 +696,7 @@ func (s *AppState) handleWS(w http.ResponseWriter, r *http.Request) {
 func (s *AppState) serveControlSocket(conn *websocket.Conn, peer protocol.PairedPeer) {
 	connectedAt := time.Now()
 	defer conn.Close()
+	conn.SetReadLimit(protocol.MaxControlFrameBytes)
 
 	s.activeConns.Add(1)
 	s.notifyUI()
@@ -722,11 +860,152 @@ func (s *AppState) serveControlSocket(conn *websocket.Conn, peer protocol.Paired
 				"copied", copied,
 				"elapsed_ms", elapsedMs,
 			)
+		case "clip_image", "clip_image_inline":
+			s.handleIncomingClipImage(peer, frame)
+		case "transfer_complete":
+			s.handleOutgoingTransferComplete(peer, frame)
+		case "transfer_failed":
+			s.handleOutgoingTransferFailed(peer, frame)
 		}
 	}
 
 	close(done)
 	<-writerDone
+}
+
+func (s *AppState) handleIncomingClipImage(peer protocol.PairedPeer, frame protocol.ControlFrame) {
+	wsLog := s.logger("ws")
+	if s.IsPaused() {
+		wsLog.Debug("ignored incoming clipboard image while paused", "peer", peer.DeviceName, "transfer_id", frame.ID)
+		return
+	}
+
+	rawB64 := frame.DataBase64
+	if rawB64 == "" {
+		rawB64 = frame.Base64
+	}
+	if rawB64 == "" {
+		wsLog.Warn("ignored incoming clip_image with empty payload", "peer", peer.DeviceName, "transfer_id", frame.ID)
+		return
+	}
+
+	imgBytes, err := base64.StdEncoding.DecodeString(rawB64)
+	if err != nil {
+		imgBytes, err = base64.RawStdEncoding.DecodeString(rawB64)
+		if err != nil {
+			wsLog.Warn("ignored incoming clip_image with invalid base64", "peer", peer.DeviceName, "transfer_id", frame.ID, "err", err)
+			return
+		}
+	}
+	if len(imgBytes) == 0 {
+		return
+	}
+	if int64(len(imgBytes)) > protocol.MaxInlineImageBytes {
+		wsLog.Warn("rejected oversized incoming clip_image",
+			"peer", peer.DeviceName,
+			"transfer_id", frame.ID,
+			"size_bytes", len(imgBytes),
+			"max_inline_bytes", protocol.MaxInlineImageBytes,
+		)
+		return
+	}
+
+	actualHash := protocol.SHA256Hex(imgBytes)
+	if expected := strings.TrimSpace(frame.SHA256); expected != "" && !strings.EqualFold(expected, actualHash) {
+		wsLog.Warn("rejected incoming clip_image with sha256 mismatch", "peer", peer.DeviceName, "transfer_id", frame.ID)
+		return
+	}
+
+	start := time.Now()
+	ts := frame.TimestampMs
+	if ts <= 0 {
+		ts = protocol.NowMs()
+	}
+	id := strings.TrimSpace(frame.ID)
+	if id == "" {
+		id = protocol.NewUUID()
+	}
+
+	// Normalize image to PNG for Windows clipboard (PNG + CF_DIB) and register
+	// both original and normalized hashes in EchoGuard BEFORE writing to clipboard.
+	pngBytes, pngErr := clipboard.EncodeImageAsPNG(imgBytes)
+	s.echoGuard.MarkReceived(actualHash)
+	if pngErr == nil && len(pngBytes) > 0 {
+		s.echoGuard.MarkReceived(protocol.SHA256Hex(pngBytes))
+	}
+
+	// Auto-save image to Downloads/Flick/ with collision resolution.
+	rawName := strings.TrimSpace(frame.FileName)
+	if rawName == "" {
+		rawName = fmt.Sprintf("screenshot-%d%s", ts, extensionForImageMime(frame.MimeType))
+	}
+	safeName := SanitizeFileName(rawName)
+	if filepath.Ext(safeName) == "" {
+		safeName += extensionForImageMime(frame.MimeType)
+	}
+
+	finalName := safeName
+	absFinalPath := ""
+	if err := os.MkdirAll(s.SaveDir, 0o755); err == nil {
+		tmpPath := filepath.Join(s.SaveDir, ".flick-img-"+protocol.NewUUID()+".tmp")
+		if writeErr := os.WriteFile(tmpPath, imgBytes, 0o644); writeErr == nil {
+			s.uploadMu.Lock()
+			resolvedName, resolvedPath, resErr := ResolveCollisionPath(s.SaveDir, safeName)
+			var renameErr error
+			if resErr == nil {
+				renameErr = os.Rename(tmpPath, resolvedPath)
+			}
+			s.uploadMu.Unlock()
+
+			if resErr == nil && renameErr == nil {
+				finalName = resolvedName
+				if abs, absErr := filepath.Abs(resolvedPath); absErr == nil {
+					absFinalPath = abs
+				} else {
+					absFinalPath = resolvedPath
+				}
+			} else {
+				_ = os.Remove(tmpPath)
+			}
+		}
+	}
+
+	copied := false
+	if s.Clipboard != nil && pngErr == nil && len(pngBytes) > 0 {
+		if err := s.Clipboard.WriteImage(pngBytes); err == nil {
+			copied = true
+		} else {
+			wsLog.Warn("failed to write incoming clip_image to clipboard", "transfer_id", id, "err", err)
+		}
+	}
+
+	elapsedMs := time.Since(start).Milliseconds()
+	if elapsedMs < 1 {
+		elapsedMs = 1
+	}
+
+	item := protocol.TransferHistoryItem{
+		ID:                id,
+		Direction:         "incoming",
+		Kind:              "image",
+		PeerName:          peer.DeviceName,
+		FileName:          finalName,
+		SizeBytes:         int64(len(imgBytes)),
+		SavedPath:         absFinalPath,
+		ElapsedMs:         elapsedMs,
+		CopiedToClipboard: copied,
+		TimestampMs:       ts,
+	}
+	s.prependHistory(item)
+	wsLog.Info("received clipboard image",
+		"peer", peer.DeviceName,
+		"transfer_id", id,
+		"file", finalName,
+		"size_bytes", item.SizeBytes,
+		"saved_path", absFinalPath,
+		"copied", copied,
+		"elapsed_ms", elapsedMs,
+	)
 }
 
 // SanitizeFileName strips path separators, traversal segments, control characters,
@@ -806,6 +1085,100 @@ func ResolveCollisionPath(dir, safeName string) (string, string, error) {
 	return "", "", errors.New("too many filename collisions")
 }
 
+func (s *AppState) setActiveTransfer(transfer *protocol.ActiveTransfer) {
+	s.mu.Lock()
+	if transfer != nil {
+		cp := *transfer
+		s.activeTransfer = &cp
+	} else {
+		s.activeTransfer = nil
+	}
+	s.mu.Unlock()
+	s.notifyUI()
+}
+
+func (s *AppState) clearActiveTransfer(id string) {
+	s.mu.Lock()
+	cleared := false
+	if s.activeTransfer != nil && s.activeTransfer.ID == id {
+		s.activeTransfer = nil
+		cleared = true
+	}
+	s.mu.Unlock()
+	if cleared {
+		s.notifyUI()
+	}
+}
+
+func (s *AppState) progressThrottle() time.Duration {
+	if s.ProgressThrottle > 0 {
+		return s.ProgressThrottle
+	}
+	return 150 * time.Millisecond
+}
+
+type uploadProgressWriter struct {
+	state      *AppState
+	transferID string
+	fileName   string
+	totalBytes int64
+	start      time.Time
+	throttle   time.Duration
+	lastEmit   time.Time
+	written    int64
+}
+
+func (w *uploadProgressWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	w.written += int64(n)
+	now := time.Now()
+	if now.Sub(w.lastEmit) >= w.throttle {
+		w.emit(now)
+	}
+	return n, nil
+}
+
+func (w *uploadProgressWriter) emit(now time.Time) {
+	w.lastEmit = now
+	elapsedSec := now.Sub(w.start).Seconds()
+	if elapsedSec < 0.001 {
+		elapsedSec = 0.001
+	}
+	speed := float64(w.written) / elapsedSec
+
+	total := w.totalBytes
+	progress := 0.0
+	if total > 0 {
+		progress = float64(w.written) / float64(total)
+		if progress > 1.0 {
+			progress = 1.0
+		}
+	} else {
+		total = w.written
+	}
+
+	w.state.setActiveTransfer(&protocol.ActiveTransfer{
+		ID:               w.transferID,
+		Direction:        "incoming",
+		Label:            fmt.Sprintf("receiving %s…", w.fileName),
+		Progress:         progress,
+		SpeedBytesPerSec: speed,
+		BytesTransferred: w.written,
+		TotalBytes:       total,
+	})
+
+	progressFrame := protocol.ControlFrame{
+		Type:             "transfer_progress",
+		ID:               w.transferID,
+		BytesTransferred: w.written,
+		TotalBytes:       total,
+		SpeedBytesPerSec: speed,
+	}
+	if raw, err := json.Marshal(progressFrame); err == nil {
+		w.state.BroadcastOutbound(string(raw))
+	}
+}
+
 func (s *AppState) maxUploadLimit() int64 {
 	if s.MaxUploadBytes > 0 {
 		return s.MaxUploadBytes
@@ -849,10 +1222,42 @@ func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	expectedTotal := r.ContentLength
+	if expectedTotal <= 0 {
+		if rawSize := strings.TrimSpace(r.URL.Query().Get("size")); rawSize != "" {
+			if parsed, parseErr := strconv.ParseInt(rawSize, 10, 64); parseErr == nil && parsed > 0 {
+				expectedTotal = parsed
+			}
+		}
+	}
+	if expectedTotal < 0 {
+		expectedTotal = 0
+	}
+
+	s.setActiveTransfer(&protocol.ActiveTransfer{
+		ID:               transferID,
+		Direction:        "incoming",
+		Label:            fmt.Sprintf("receiving %s…", safeName),
+		Progress:         0,
+		SpeedBytesPerSec: 0,
+		BytesTransferred: 0,
+		TotalBytes:       expectedTotal,
+	})
+	defer s.clearActiveTransfer(transferID)
+
 	limitedBody := http.MaxBytesReader(w, r.Body, s.maxUploadLimit())
 	hasher := sha256.New()
+	progress := &uploadProgressWriter{
+		state:      s,
+		transferID: transferID,
+		fileName:   safeName,
+		totalBytes: expectedTotal,
+		start:      start,
+		throttle:   s.progressThrottle(),
+		lastEmit:   start,
+	}
 	copyBuf := make([]byte, 256*1024)
-	totalBytes, copyErr := io.CopyBuffer(io.MultiWriter(file, hasher), limitedBody, copyBuf)
+	totalBytes, copyErr := io.CopyBuffer(io.MultiWriter(file, hasher, progress), limitedBody, copyBuf)
 	closeErr := file.Close()
 
 	if copyErr != nil {
@@ -961,6 +1366,331 @@ func (s *AppState) handleUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, item)
 }
 
+func (s *AppState) stagedTTL() time.Duration {
+	if s.StagedTransferTTL > 0 {
+		return s.StagedTransferTTL
+	}
+	return 15 * time.Minute
+}
+
+func (s *AppState) pruneStagedTransfersLocked(now time.Time) {
+	if s.stagedTransfers == nil {
+		s.stagedTransfers = make(map[string]*stagedTransfer)
+		return
+	}
+	ttl := s.stagedTTL()
+	for id, tr := range s.stagedTransfers {
+		if now.Sub(tr.CreatedAt) > ttl {
+			_ = os.Remove(tr.TempPath)
+			delete(s.stagedTransfers, id)
+		}
+	}
+}
+
+// stageOutgoingFile streams src into a staging temp file in os.TempDir() using a flat
+// 256 KB buffer while computing SHA-256 incrementally, registers the transfer, sets
+// activeTransfer, and broadcasts a file_offer ControlFrame over /ws.
+func (s *AppState) stageOutgoingFile(src io.Reader, rawFileName, rawMimeType string, autoCopy bool) (*stagedTransfer, error) {
+	safeName := SanitizeFileName(rawFileName)
+	mimeType := strings.TrimSpace(rawMimeType)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	kind := "file"
+	if strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+		kind = "image"
+	}
+
+	tmpFile, err := os.CreateTemp("", "flick-out-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create staging file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+
+	maxLimit := s.maxUploadLimit()
+	hasher := sha256.New()
+	copyBuf := make([]byte, 256*1024)
+	written, copyErr := io.CopyBuffer(io.MultiWriter(tmpFile, hasher), io.LimitReader(src, maxLimit+1), copyBuf)
+	closeErr := tmpFile.Close()
+
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("failed to flush staging file: %w", closeErr)
+	}
+	if written > maxLimit {
+		_ = os.Remove(tmpPath)
+		return nil, errFileTooLarge
+	}
+
+	now := time.Now()
+	transfer := &stagedTransfer{
+		ID:                  protocol.NewUUID(),
+		FileName:            safeName,
+		MimeType:            mimeType,
+		SizeBytes:           written,
+		SHA256:              hex.EncodeToString(hasher.Sum(nil)),
+		TempPath:            tmpPath,
+		Kind:                kind,
+		AutoCopyToClipboard: autoCopy,
+		CreatedAt:           now,
+	}
+
+	s.stagingMu.Lock()
+	s.pruneStagedTransfersLocked(now)
+	s.stagedTransfers[transfer.ID] = transfer
+	s.stagingMu.Unlock()
+
+	s.setActiveTransfer(&protocol.ActiveTransfer{
+		ID:               transfer.ID,
+		Direction:        "outgoing",
+		Label:            fmt.Sprintf("beaming %s…", transfer.FileName),
+		Progress:         0,
+		SpeedBytesPerSec: 0,
+		BytesTransferred: 0,
+		TotalBytes:       transfer.SizeBytes,
+	})
+
+	offer := protocol.ControlFrame{
+		Type:                "file_offer",
+		ID:                  transfer.ID,
+		OriginDeviceID:      s.DeviceID,
+		FileName:            transfer.FileName,
+		MimeType:            transfer.MimeType,
+		SizeBytes:           transfer.SizeBytes,
+		SHA256:              transfer.SHA256,
+		AutoCopyToClipboard: transfer.AutoCopyToClipboard,
+		TimestampMs:         protocol.NowMs(),
+	}
+	if raw, err := json.Marshal(offer); err == nil {
+		s.BroadcastOutbound(string(raw))
+	}
+
+	s.logger("download").Info("staged outgoing file",
+		"transfer_id", transfer.ID,
+		"file", transfer.FileName,
+		"mime_type", transfer.MimeType,
+		"size_bytes", transfer.SizeBytes,
+	)
+
+	return transfer, nil
+}
+
+type downloadProgressWriter struct {
+	dst        io.Writer
+	state      *AppState
+	transferID string
+	fileName   string
+	totalBytes int64
+	start      time.Time
+	throttle   time.Duration
+	lastEmit   time.Time
+	written    int64
+}
+
+func (w *downloadProgressWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.written += int64(n)
+		now := time.Now()
+		if now.Sub(w.lastEmit) >= w.throttle {
+			w.emit(now)
+		}
+	}
+	return n, err
+}
+
+func (w *downloadProgressWriter) emit(now time.Time) {
+	w.lastEmit = now
+	elapsedSec := now.Sub(w.start).Seconds()
+	if elapsedSec < 0.001 {
+		elapsedSec = 0.001
+	}
+	speed := float64(w.written) / elapsedSec
+
+	total := w.totalBytes
+	progress := 1.0
+	if total > 0 {
+		progress = float64(w.written) / float64(total)
+		if progress > 1.0 {
+			progress = 1.0
+		}
+	} else {
+		total = w.written
+	}
+
+	w.state.setActiveTransfer(&protocol.ActiveTransfer{
+		ID:               w.transferID,
+		Direction:        "outgoing",
+		Label:            fmt.Sprintf("beaming %s…", w.fileName),
+		Progress:         progress,
+		SpeedBytesPerSec: speed,
+		BytesTransferred: w.written,
+		TotalBytes:       total,
+	})
+}
+
+// handleDownload serves a staged outgoing file over the mTLS Bulk Data Lane using
+// a flat 256 KB streaming buffer while publishing live MB/s progress to the desktop UI.
+func (s *AppState) handleDownload(w http.ResponseWriter, r *http.Request) {
+	dlLog := s.logger("download")
+	peer, ok := s.verifiedPeerFromRequest(r)
+	if !ok {
+		dlLog.Warn("download rejected", "remote", r.RemoteAddr, "reason", "missing_mtls_cert")
+		writeJSON(w, http.StatusForbidden, errorBody{
+			Error: "mTLS client certificate required for Bulk Data Lane",
+		})
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "transfer id is required"})
+		return
+	}
+
+	now := time.Now()
+	s.stagingMu.Lock()
+	s.pruneStagedTransfersLocked(now)
+	tr, exists := s.stagedTransfers[id]
+	var transferCopy stagedTransfer
+	if exists {
+		tr.DownloadStartedAt = now
+		transferCopy = *tr
+	}
+	s.stagingMu.Unlock()
+
+	if !exists {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "staged transfer not found"})
+		return
+	}
+
+	file, err := os.Open(transferCopy.TempPath)
+	if err != nil {
+		dlLog.Warn("staged file missing on disk", "peer", peer.DeviceName, "transfer_id", id, "err", err)
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "staged file unavailable"})
+		return
+	}
+	defer file.Close()
+
+	w.Header().Set("Content-Type", transferCopy.MimeType)
+	w.Header().Set("Content-Length", strconv.FormatInt(transferCopy.SizeBytes, 10))
+	w.Header().Set("X-Flick-SHA256", transferCopy.SHA256)
+	w.Header().Set("X-Flick-FileName", transferCopy.FileName)
+	w.WriteHeader(http.StatusOK)
+
+	progress := &downloadProgressWriter{
+		dst:        w,
+		state:      s,
+		transferID: transferCopy.ID,
+		fileName:   transferCopy.FileName,
+		totalBytes: transferCopy.SizeBytes,
+		start:      now,
+		throttle:   s.progressThrottle(),
+		lastEmit:   now,
+	}
+	copyBuf := make([]byte, 256*1024)
+	if _, err := io.CopyBuffer(progress, file, copyBuf); err != nil {
+		dlLog.Warn("outgoing file stream interrupted",
+			"peer", peer.DeviceName,
+			"transfer_id", transferCopy.ID,
+			"file", transferCopy.FileName,
+			"err", err,
+		)
+		s.clearActiveTransfer(transferCopy.ID)
+		return
+	}
+	progress.emit(time.Now())
+}
+
+func (s *AppState) handleOutgoingTransferComplete(peer protocol.PairedPeer, frame protocol.ControlFrame) {
+	id := strings.TrimSpace(frame.ID)
+	if id == "" {
+		return
+	}
+
+	s.stagingMu.Lock()
+	tr, exists := s.stagedTransfers[id]
+	if exists {
+		delete(s.stagedTransfers, id)
+	}
+	s.stagingMu.Unlock()
+
+	if !exists {
+		return
+	}
+
+	_ = os.Remove(tr.TempPath)
+	s.clearActiveTransfer(tr.ID)
+
+	elapsedMs := frame.ElapsedMs
+	if elapsedMs <= 0 {
+		refTime := tr.DownloadStartedAt
+		if refTime.IsZero() {
+			refTime = tr.CreatedAt
+		}
+		elapsedMs = time.Since(refTime).Milliseconds()
+	}
+	if elapsedMs < 1 {
+		elapsedMs = 1
+	}
+	speed := uint64((tr.SizeBytes * 1000) / elapsedMs)
+
+	item := protocol.TransferHistoryItem{
+		ID:                tr.ID,
+		Direction:         "outgoing",
+		Kind:              tr.Kind,
+		PeerName:          peer.DeviceName,
+		FileName:          tr.FileName,
+		SizeBytes:         tr.SizeBytes,
+		SavedPath:         frame.SavedPath,
+		ElapsedMs:         elapsedMs,
+		SpeedBytesPerSec:  &speed,
+		CopiedToClipboard: frame.CopiedToClipboard,
+		TimestampMs:       protocol.NowMs(),
+	}
+	s.prependHistory(item)
+	s.logger("download").Info("outgoing file transfer complete",
+		"peer", peer.DeviceName,
+		"transfer_id", tr.ID,
+		"file", tr.FileName,
+		"size_bytes", tr.SizeBytes,
+		"elapsed_ms", elapsedMs,
+		"speed_bytes_per_sec", speed,
+		"sha256_verified", frame.SHA256Verified,
+	)
+}
+
+func (s *AppState) handleOutgoingTransferFailed(peer protocol.PairedPeer, frame protocol.ControlFrame) {
+	id := strings.TrimSpace(frame.ID)
+	if id == "" {
+		return
+	}
+
+	s.stagingMu.Lock()
+	tr, exists := s.stagedTransfers[id]
+	if exists {
+		delete(s.stagedTransfers, id)
+	}
+	s.stagingMu.Unlock()
+
+	if !exists {
+		return
+	}
+
+	_ = os.Remove(tr.TempPath)
+	s.clearActiveTransfer(tr.ID)
+	s.logger("download").Warn("outgoing file transfer failed",
+		"peer", peer.DeviceName,
+		"transfer_id", tr.ID,
+		"file", tr.FileName,
+		"reason", frame.Reason,
+	)
+}
+
 func (s *AppState) handleAPISnapshot(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.Snapshot())
 }
@@ -1035,6 +1765,41 @@ func (s *AppState) handleAPISendText(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, item)
 }
 
+func (s *AppState) handleAPISendFile(w http.ResponseWriter, r *http.Request) {
+	rawFileName := strings.TrimSpace(r.URL.Query().Get("fileName"))
+	if rawFileName == "" {
+		rawFileName = "flick_file.bin"
+	}
+	mimeType := strings.TrimSpace(r.URL.Query().Get("mimeType"))
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	limitedBody := http.MaxBytesReader(w, r.Body, s.maxUploadLimit())
+	staged, err := s.stageOutgoingFile(limitedBody, rawFileName, mimeType, false)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.Is(err, errFileTooLarge) || errors.As(err, &maxBytesErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, errorBody{
+				Error: "file exceeds maximum allowed size",
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, errorBody{
+			Error: "failed to stage outgoing file",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, stagedFileResponse{
+		ID:        staged.ID,
+		FileName:  staged.FileName,
+		MimeType:  staged.MimeType,
+		SizeBytes: staged.SizeBytes,
+		SHA256:    staged.SHA256,
+	})
+}
+
 func (s *AppState) handleAPICopy(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID string `json:"id"`
@@ -1065,7 +1830,32 @@ func (s *AppState) handleAPICopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if (found.Kind == "file" || found.Kind == "image") && found.SavedPath != "" {
+	if found.Kind == "image" && found.SavedPath != "" {
+		if s.Clipboard != nil {
+			copiedImage := false
+			if info, err := os.Stat(found.SavedPath); err == nil && info.Size() > 0 && info.Size() <= protocol.MaxInlineImageBytes {
+				if rawBytes, err := os.ReadFile(found.SavedPath); err == nil {
+					if pngBytes, err := clipboard.EncodeImageAsPNG(rawBytes); err == nil && len(pngBytes) > 0 {
+						s.echoGuard.MarkReceived(protocol.SHA256Hex(rawBytes))
+						s.echoGuard.MarkReceived(protocol.SHA256Hex(pngBytes))
+						if err := s.Clipboard.WriteImage(pngBytes); err == nil {
+							copiedImage = true
+						}
+					}
+				}
+			}
+			if !copiedImage {
+				if err := s.Clipboard.WriteFiles([]string{found.SavedPath}); err != nil {
+					writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to write image to clipboard"})
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if found.Kind == "file" && found.SavedPath != "" {
 		if s.Clipboard != nil {
 			if err := s.Clipboard.WriteFiles([]string{found.SavedPath}); err != nil {
 				writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to write file to clipboard"})

@@ -5,8 +5,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -370,10 +374,11 @@ func TestLocalUIAPI(t *testing.T) {
 }
 
 type mockClipboard struct {
-	mu         sync.Mutex
-	writes     []string
-	fileWrites [][]string
-	writeErr   error
+	mu          sync.Mutex
+	writes      []string
+	imageWrites [][]byte
+	fileWrites  [][]string
+	writeErr    error
 }
 
 func (m *mockClipboard) ReadText() (string, bool, error) {
@@ -385,6 +390,18 @@ func (m *mockClipboard) ReadText() (string, bool, error) {
 	return m.writes[len(m.writes)-1], false, nil
 }
 
+func (m *mockClipboard) ReadImage() ([]byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.imageWrites) == 0 {
+		return nil, false, nil
+	}
+	last := m.imageWrites[len(m.imageWrites)-1]
+	cp := make([]byte, len(last))
+	copy(cp, last)
+	return cp, false, nil
+}
+
 func (m *mockClipboard) WriteText(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -392,6 +409,18 @@ func (m *mockClipboard) WriteText(text string) error {
 		return m.writeErr
 	}
 	m.writes = append(m.writes, text)
+	return nil
+}
+
+func (m *mockClipboard) WriteImage(pngBytes []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.writeErr != nil {
+		return m.writeErr
+	}
+	cp := make([]byte, len(pngBytes))
+	copy(cp, pngBytes)
+	m.imageWrites = append(m.imageWrites, cp)
 	return nil
 }
 
@@ -417,6 +446,18 @@ func (m *mockClipboard) Writes() []string {
 	defer m.mu.Unlock()
 	out := make([]string, len(m.writes))
 	copy(out, m.writes)
+	return out
+}
+
+func (m *mockClipboard) ImageWrites() [][]byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([][]byte, len(m.imageWrites))
+	for i, w := range m.imageWrites {
+		cp := make([]byte, len(w))
+		copy(cp, w)
+		out[i] = cp
+	}
 	return out
 }
 
@@ -856,5 +897,633 @@ func TestStreamingUploadCFHDROPIntegrityCollisionsAndLocalAPI(t *testing.T) {
 	missingResp.Body.Close()
 	if missingResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 from POST /api/reveal when file deleted, got %d", missingResp.StatusCode)
+	}
+}
+
+type chunkedSlowReader struct {
+	data      []byte
+	offset    int
+	chunkSize int
+	delay     time.Duration
+}
+
+func (r *chunkedSlowReader) Read(p []byte) (int, error) {
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	if r.offset > 0 && r.delay > 0 {
+		time.Sleep(r.delay)
+	}
+	end := r.offset + r.chunkSize
+	if end > len(r.data) {
+		end = len(r.data)
+	}
+	n := copy(p, r.data[r.offset:end])
+	r.offset += n
+	return n, nil
+}
+
+func TestUploadLiveProgressAndClearing(t *testing.T) {
+	serverConfigDir := t.TempDir()
+	saveDir := t.TempDir()
+	phoneDir := t.TempDir()
+
+	state, err := NewAppState("127.0.0.1", 0, serverConfigDir, saveDir)
+	if err != nil {
+		t.Fatalf("NewAppState failed: %v", err)
+	}
+	state.ProgressThrottle = 15 * time.Millisecond
+	state.Clipboard = &mockClipboard{}
+
+	phoneID, err := crypto.LoadOrCreateIdentity(phoneDir, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("phone identity failed: %v", err)
+	}
+	if err := state.TrustStore.UpsertPeer(protocol.PairedPeer{
+		DeviceID:        phoneID.DeviceID,
+		DeviceName:      "Pixel 9 Pro",
+		Platform:        "android",
+		CertFingerprint: phoneID.CertFingerprint,
+		PairedAtMs:      protocol.NowMs(),
+	}, phoneID.CertPEM); err != nil {
+		t.Fatalf("UpsertPeer failed: %v", err)
+	}
+
+	serverTLSCfg, err := crypto.BuildServerTLSConfig(state.Identity, state.TrustStore)
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig failed: %v", err)
+	}
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	tlsLn := tls.NewListener(rawLn, serverTLSCfg)
+	srv := &http.Server{Handler: state.LANHandler()}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	uiSub := state.subscribeUI()
+	defer state.unsubscribeUI(uiSub)
+	outSub := state.subscribeOutbound()
+	defer state.unsubscribeOutbound(outSub)
+
+	payload := bytes.Repeat([]byte("flick-stream-chunk-"), 8192) // ~155 KB
+	hash := protocol.SHA256Hex(payload)
+
+	reader := &chunkedSlowReader{
+		data:      payload,
+		chunkSize: 32 * 1024,
+		delay:     20 * time.Millisecond,
+	}
+
+	req, err := http.NewRequest(
+		http.MethodPut,
+		"https://"+rawLn.Addr().String()+"/upload/demo-video.mp4?id=tx-progress-1&sha256="+hash,
+		reader,
+	)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req.ContentLength = int64(len(payload))
+
+	pairedHTTP := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: buildPinnedClientTLSConfig(state.CertFingerprint, phoneID),
+		},
+		Timeout: 5 * time.Second,
+	}
+
+	resp, err := pairedHTTP.Do(req)
+	if err != nil {
+		t.Fatalf("PUT upload failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+
+	// Verify activeTransfer is cleared after upload finishes.
+	if snap := state.Snapshot(); snap.ActiveTransfer != nil {
+		t.Fatalf("expected ActiveTransfer to be nil after completion, got %+v", snap.ActiveTransfer)
+	}
+
+	// Verify at least one snapshot update carried a non-zero ActiveTransfer with speed > 0.
+	sawActiveUI := false
+drainUI:
+	for {
+		select {
+		case raw := <-uiSub:
+			var snap protocol.DesktopSnapshot
+			if err := json.Unmarshal(raw, &snap); err == nil && snap.ActiveTransfer != nil {
+				if snap.ActiveTransfer.ID == "tx-progress-1" &&
+					snap.ActiveTransfer.BytesTransferred > 0 &&
+					snap.ActiveTransfer.SpeedBytesPerSec > 0 {
+					sawActiveUI = true
+				}
+			}
+		default:
+			break drainUI
+		}
+	}
+	if !sawActiveUI {
+		t.Fatalf("expected at least one UI snapshot with live ActiveTransfer progress and speed")
+	}
+
+	// Verify at least one transfer_progress ControlFrame was broadcast.
+	sawProgressFrame := false
+drainOut:
+	for {
+		select {
+		case raw := <-outSub:
+			var frame protocol.ControlFrame
+			if err := json.Unmarshal([]byte(raw), &frame); err == nil && frame.Type == "transfer_progress" {
+				if frame.ID == "tx-progress-1" && frame.BytesTransferred > 0 && frame.SpeedBytesPerSec > 0 {
+					sawProgressFrame = true
+				}
+			}
+		default:
+			break drainOut
+		}
+	}
+	if !sawProgressFrame {
+		t.Fatalf("expected at least one transfer_progress broadcast frame")
+	}
+}
+
+func makeTestPNG(t *testing.T, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestInlineImageClipboardSyncAndEchoSuppression(t *testing.T) {
+	serverConfigDir := t.TempDir()
+	saveDir := t.TempDir()
+	phoneDir := t.TempDir()
+
+	state, err := NewAppState("127.0.0.1", 0, serverConfigDir, saveDir)
+	if err != nil {
+		t.Fatalf("NewAppState failed: %v", err)
+	}
+	mockClip := &mockClipboard{}
+	state.Clipboard = mockClip
+	state.PingInitialWait = 10 * time.Second
+	state.PingInterval = 10 * time.Second
+
+	phoneID, err := crypto.LoadOrCreateIdentity(phoneDir, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("phone identity failed: %v", err)
+	}
+	if err := state.TrustStore.UpsertPeer(protocol.PairedPeer{
+		DeviceID:        "and-pixel9",
+		DeviceName:      "Pixel 9 Pro",
+		Platform:        "android",
+		CertFingerprint: phoneID.CertFingerprint,
+		PairedAtMs:      protocol.NowMs(),
+	}, phoneID.CertPEM); err != nil {
+		t.Fatalf("UpsertPeer failed: %v", err)
+	}
+
+	serverTLSCfg, err := crypto.BuildServerTLSConfig(state.Identity, state.TrustStore)
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig failed: %v", err)
+	}
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	tlsLn := tls.NewListener(rawLn, serverTLSCfg)
+	srv := &http.Server{Handler: state.LANHandler()}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	dialer := websocket.Dialer{
+		TLSClientConfig:  buildPinnedClientTLSConfig(state.CertFingerprint, phoneID),
+		HandshakeTimeout: 3 * time.Second,
+	}
+	wsConn, _, err := dialer.Dial("wss://"+rawLn.Addr().String()+"/ws", nil)
+	if err != nil {
+		t.Fatalf("mTLS WebSocket dial failed: %v", err)
+	}
+	defer wsConn.Close()
+
+	// 1. Incoming clip_image from Android auto-saves to Downloads/Flick/, writes image to clipboard, and records history.
+	incomingPNG := makeTestPNG(t, 124, 58, 237)
+	incomingHash := protocol.SHA256Hex(incomingPNG)
+	inFrame := protocol.ControlFrame{
+		Type:           "clip_image",
+		ID:             "img-in-1",
+		OriginDeviceID: "and-pixel9",
+		MimeType:       "image/png",
+		FileName:       "pixel-shot.png",
+		DataBase64:     base64.StdEncoding.EncodeToString(incomingPNG),
+		SizeBytes:      int64(len(incomingPNG)),
+		SHA256:         incomingHash,
+		TimestampMs:    protocol.NowMs(),
+	}
+	if err := wsConn.WriteJSON(inFrame); err != nil {
+		t.Fatalf("write incoming clip_image failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if len(mockClip.ImageWrites()) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected incoming clip_image to call Clipboard.WriteImage")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := mockClip.ImageWrites()[0]; !bytes.Equal(got, incomingPNG) {
+		t.Fatalf("Clipboard.WriteImage payload mismatch")
+	}
+
+	// Verify auto-saved file on disk and history item.
+	time.Sleep(25 * time.Millisecond)
+	snap := state.Snapshot()
+	if len(snap.History) != 1 {
+		t.Fatalf("expected 1 history item, got %d", len(snap.History))
+	}
+	item := snap.History[0]
+	if item.ID != "img-in-1" || item.Kind != "image" || item.Direction != "incoming" || !item.CopiedToClipboard {
+		t.Fatalf("unexpected incoming image history item: %+v", item)
+	}
+	if item.FileName != "pixel-shot.png" || item.SavedPath == "" {
+		t.Fatalf("expected saved file metadata, got %+v", item)
+	}
+	savedBytes, err := os.ReadFile(item.SavedPath)
+	if err != nil || !bytes.Equal(savedBytes, incomingPNG) {
+		t.Fatalf("saved image content mismatch: err=%v", err)
+	}
+
+	// 2. EchoGuard MUST suppress local WM_CLIPBOARDUPDATE fired by our own incoming image write.
+	if _, synced := state.HandleLocalClipboardChange(clipboard.Event{ImagePNG: incomingPNG}); synced {
+		t.Fatalf("expected EchoGuard to suppress echo of recently received image")
+	}
+
+	// 3. Corrupted SHA-256 incoming clip_image MUST be rejected.
+	badHashFrame := inFrame
+	badHashFrame.ID = "img-bad-hash"
+	badHashFrame.SHA256 = "deadbeef"
+	if err := wsConn.WriteJSON(badHashFrame); err != nil {
+		t.Fatalf("write bad-hash clip_image failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if len(mockClip.ImageWrites()) != 1 {
+		t.Fatalf("expected corrupted sha256 clip_image to be rejected")
+	}
+
+	// 4. Outgoing local screenshot <= 2 MB broadcasts clip_image over Control Lane and records history.
+	outgoingPNG := makeTestPNG(t, 16, 185, 129)
+	outgoingHash := protocol.SHA256Hex(outgoingPNG)
+	outItem, synced := state.HandleLocalClipboardChange(clipboard.Event{ImagePNG: outgoingPNG})
+	if !synced || outItem.Kind != "image" || outItem.Direction != "outgoing" {
+		t.Fatalf("expected outgoing image sync, got synced=%v item=%+v", synced, outItem)
+	}
+
+	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var pushed protocol.ControlFrame
+	if err := wsConn.ReadJSON(&pushed); err != nil {
+		t.Fatalf("expected clip_image frame on Control Lane, read failed: %v", err)
+	}
+	if pushed.Type != "clip_image" || pushed.SHA256 != outgoingHash || pushed.SizeBytes != int64(len(outgoingPNG)) {
+		t.Fatalf("unexpected outgoing clip_image ControlFrame: %+v", pushed)
+	}
+	decodedPushed, err := base64.StdEncoding.DecodeString(pushed.DataBase64)
+	if err != nil || !bytes.Equal(decodedPushed, outgoingPNG) {
+		t.Fatalf("outgoing clip_image base64 payload mismatch: err=%v", err)
+	}
+
+	// 5. Outgoing local image > 2 MB MUST NOT be sent over Control Lane.
+	oversized := make([]byte, protocol.MaxInlineImageBytes+1)
+	if _, synced := state.HandleLocalClipboardChange(clipboard.Event{ImagePNG: oversized}); synced {
+		t.Fatalf("expected > 2 MB image to be excluded from inline Control Lane")
+	}
+
+	// 6. POST /api/copy on an image history item writes image via WriteImage and suppresses echo.
+	uiSrv := httptest.NewServer(state.UIHandler())
+	defer uiSrv.Close()
+
+	copyResp, err := http.Post(uiSrv.URL+"/api/copy", "application/json", strings.NewReader(`{"id":"img-in-1"}`))
+	if err != nil {
+		t.Fatalf("POST /api/copy failed: %v", err)
+	}
+	copyResp.Body.Close()
+	if copyResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 from /api/copy on image, got %d", copyResp.StatusCode)
+	}
+	if writes := mockClip.ImageWrites(); len(writes) != 2 || !bytes.Equal(writes[1], incomingPNG) {
+		t.Fatalf("expected /api/copy to call WriteImage with saved PNG, got %d writes", len(writes))
+	}
+	if _, synced := state.HandleLocalClipboardChange(clipboard.Event{ImagePNG: incomingPNG}); synced {
+		t.Fatalf("expected /api/copy on image to suppress echo back to peer")
+	}
+}
+
+func TestOutgoingFileStreamingDownloadAndCompletion(t *testing.T) {
+	serverConfigDir := t.TempDir()
+	saveDir := t.TempDir()
+	phoneDir := t.TempDir()
+
+	state, err := NewAppState("127.0.0.1", 0, serverConfigDir, saveDir)
+	if err != nil {
+		t.Fatalf("NewAppState failed: %v", err)
+	}
+	state.PingInitialWait = 10 * time.Second
+	state.PingInterval = 10 * time.Second
+	state.ProgressThrottle = 1 * time.Millisecond
+
+	serverTLSCfg, err := crypto.BuildServerTLSConfig(state.Identity, state.TrustStore)
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig failed: %v", err)
+	}
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	tlsLn := tls.NewListener(rawLn, serverTLSCfg)
+	lanSrv := &http.Server{Handler: state.LANHandler()}
+	go func() {
+		_ = lanSrv.Serve(tlsLn)
+	}()
+	defer lanSrv.Close()
+
+	uiSrv := httptest.NewServer(state.UIHandler())
+	defer uiSrv.Close()
+
+	addr := rawLn.Addr().String()
+	baseURL := "https://" + addr
+
+	phoneID, err := crypto.LoadOrCreateIdentity(phoneDir, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("phone identity failed: %v", err)
+	}
+
+	// Pair phone first.
+	qr := state.CreatePairingQR()
+	pairReq := protocol.PairRequest{
+		PairingToken: qr.PairingToken,
+		DeviceID:     phoneID.DeviceID,
+		DeviceName:   "Pixel 9 Pro",
+		Platform:     "android",
+		CertPEM:      string(phoneID.CertPEM),
+	}
+	pairBody, _ := json.Marshal(pairReq)
+	anonClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: buildPinnedClientTLSConfig(state.CertFingerprint, nil),
+		},
+		Timeout: 5 * time.Second,
+	}
+	pairResp, err := anonClient.Post(baseURL+"/pair", "application/json", bytes.NewReader(pairBody))
+	if err != nil {
+		t.Fatalf("POST /pair failed: %v", err)
+	}
+	pairResp.Body.Close()
+	if pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /pair, got %d", pairResp.StatusCode)
+	}
+
+	// Connect mTLS WebSocket Control Lane.
+	mtlsTLS := buildPinnedClientTLSConfig(state.CertFingerprint, phoneID)
+	dialer := websocket.Dialer{
+		TLSClientConfig:  mtlsTLS,
+		HandshakeTimeout: 3 * time.Second,
+	}
+	wsConn, _, err := dialer.Dial("wss://"+addr+"/ws", nil)
+	if err != nil {
+		t.Fatalf("mTLS WebSocket dial failed: %v", err)
+	}
+	defer wsConn.Close()
+
+	hello := protocol.ControlFrame{
+		Type:            "hello",
+		ProtocolVersion: protocol.ProtocolVersion,
+		DeviceID:        phoneID.DeviceID,
+		DeviceName:      "Pixel 9 Pro",
+		Platform:        "android",
+	}
+	if err := wsConn.WriteJSON(hello); err != nil {
+		t.Fatalf("send hello failed: %v", err)
+	}
+
+	// Wait briefly so the server registers the WS subscriber.
+	time.Sleep(30 * time.Millisecond)
+
+	// 1. Desktop UI streams a 512 KB file to POST /api/send-file.
+	payload := bytes.Repeat([]byte("FLICK-STREAM-CHUNK-0123456789ABCDEF"), 15000) // ~525 KB
+	expectedHash := protocol.SHA256Hex(payload)
+
+	sendReq, err := http.NewRequest(
+		http.MethodPost,
+		uiSrv.URL+"/api/send-file?fileName=demo%20report.pdf&mimeType=application%2Fpdf",
+		bytes.NewReader(payload),
+	)
+	if err != nil {
+		t.Fatalf("build send-file request failed: %v", err)
+	}
+	sendReq.Header.Set("Content-Type", "application/octet-stream")
+	sendResp, err := http.DefaultClient.Do(sendReq)
+	if err != nil {
+		t.Fatalf("POST /api/send-file failed: %v", err)
+	}
+	defer sendResp.Body.Close()
+	if sendResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted from /api/send-file, got %d", sendResp.StatusCode)
+	}
+
+	var staged stagedFileResponse
+	if err := json.NewDecoder(sendResp.Body).Decode(&staged); err != nil {
+		t.Fatalf("decode send-file response failed: %v", err)
+	}
+	if staged.ID == "" || staged.FileName != "demo report.pdf" || staged.SizeBytes != int64(len(payload)) || staged.SHA256 != expectedHash {
+		t.Fatalf("unexpected stagedFileResponse: %+v", staged)
+	}
+
+	// Capture temp file path to verify cleanup later.
+	state.stagingMu.Lock()
+	stagedEntry := state.stagedTransfers[staged.ID]
+	state.stagingMu.Unlock()
+	if stagedEntry == nil {
+		t.Fatalf("expected staged transfer %s to be registered", staged.ID)
+	}
+	tempPath := stagedEntry.TempPath
+	if _, err := os.Stat(tempPath); err != nil {
+		t.Fatalf("expected staging temp file to exist at %s: %v", tempPath, err)
+	}
+
+	// 2. Android receives file_offer ControlFrame over /ws.
+	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var offer protocol.ControlFrame
+	if err := wsConn.ReadJSON(&offer); err != nil {
+		t.Fatalf("expected file_offer on /ws, read failed: %v", err)
+	}
+	if offer.Type != "file_offer" || offer.ID != staged.ID || offer.FileName != "demo report.pdf" ||
+		offer.MimeType != "application/pdf" || offer.SizeBytes != int64(len(payload)) || offer.SHA256 != expectedHash {
+		t.Fatalf("unexpected file_offer frame: %+v", offer)
+	}
+
+	// 3. Unauthorized client without mTLS cert MUST be rejected on GET /download/{id}.
+	unauthResp, err := anonClient.Get(baseURL + "/download/" + staged.ID)
+	if err != nil {
+		t.Fatalf("anonymous GET /download failed unexpectedly: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for unauthenticated /download, got %d", unauthResp.StatusCode)
+	}
+
+	// 4. Paired Android streams GET /download/{id} over mTLS.
+	mtlsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: mtlsTLS,
+		},
+		Timeout: 5 * time.Second,
+	}
+	dlResp, err := mtlsClient.Get(baseURL + "/download/" + staged.ID)
+	if err != nil {
+		t.Fatalf("mTLS GET /download failed: %v", err)
+	}
+	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /download, got %d", dlResp.StatusCode)
+	}
+	if gotHash := dlResp.Header.Get("X-Flick-SHA256"); gotHash != expectedHash {
+		t.Fatalf("expected X-Flick-SHA256=%s, got %s", expectedHash, gotHash)
+	}
+	if gotName := dlResp.Header.Get("X-Flick-FileName"); gotName != "demo report.pdf" {
+		t.Fatalf("expected X-Flick-FileName=%q, got %q", "demo report.pdf", gotName)
+	}
+	if gotCT := dlResp.Header.Get("Content-Type"); gotCT != "application/pdf" {
+		t.Fatalf("expected Content-Type=application/pdf, got %q", gotCT)
+	}
+
+	downloaded, err := io.ReadAll(dlResp.Body)
+	if err != nil {
+		t.Fatalf("failed reading download body: %v", err)
+	}
+	if !bytes.Equal(downloaded, payload) {
+		t.Fatalf("downloaded bytes mismatch: got %d bytes, want %d", len(downloaded), len(payload))
+	}
+
+	// Snapshot should reflect outgoing activeTransfer progress before transfer_complete.
+	snapDuring := state.Snapshot()
+	if snapDuring.ActiveTransfer == nil || snapDuring.ActiveTransfer.ID != staged.ID || snapDuring.ActiveTransfer.Direction != "outgoing" {
+		t.Fatalf("expected outgoing ActiveTransfer during download, got %+v", snapDuring.ActiveTransfer)
+	}
+	if snapDuring.ActiveTransfer.BytesTransferred != int64(len(payload)) {
+		t.Fatalf("expected BytesTransferred=%d, got %d", len(payload), snapDuring.ActiveTransfer.BytesTransferred)
+	}
+
+	// 5. Android sends transfer_complete over /ws -> history recorded, activeTransfer cleared, temp file removed.
+	complete := protocol.ControlFrame{
+		Type:              "transfer_complete",
+		ID:                staged.ID,
+		SavedPath:         "Download/Flick/demo report.pdf",
+		CopiedToClipboard: false,
+		ElapsedMs:         42,
+		SHA256Verified:    true,
+	}
+	if err := wsConn.WriteJSON(complete); err != nil {
+		t.Fatalf("send transfer_complete failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := state.Snapshot()
+		if snap.ActiveTransfer == nil && len(snap.History) > 0 && snap.History[0].ID == staged.ID {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	snapAfter := state.Snapshot()
+	if snapAfter.ActiveTransfer != nil {
+		t.Fatalf("expected ActiveTransfer to be cleared after transfer_complete, got %+v", snapAfter.ActiveTransfer)
+	}
+	if len(snapAfter.History) == 0 || snapAfter.History[0].ID != staged.ID {
+		t.Fatalf("expected outgoing history item for %s, got %+v", staged.ID, snapAfter.History)
+	}
+	hist := snapAfter.History[0]
+	if hist.Direction != "outgoing" || hist.Kind != "file" || hist.FileName != "demo report.pdf" ||
+		hist.SizeBytes != int64(len(payload)) || hist.ElapsedMs != 42 || hist.SpeedBytesPerSec == nil || *hist.SpeedBytesPerSec == 0 {
+		t.Fatalf("unexpected outgoing history item: %+v", hist)
+	}
+	if _, err := os.Stat(tempPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected staging temp file %s to be deleted after transfer_complete, stat err=%v", tempPath, err)
+	}
+
+	// Subsequent download of completed transfer returns 404.
+	goneResp, err := mtlsClient.Get(baseURL + "/download/" + staged.ID)
+	if err != nil {
+		t.Fatalf("GET /download after completion failed: %v", err)
+	}
+	goneResp.Body.Close()
+	if goneResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after transfer_complete cleanup, got %d", goneResp.StatusCode)
+	}
+
+	// 6. transfer_failed cleans up staging file and clears activeTransfer without adding history.
+	failReq, _ := http.NewRequest(http.MethodPost, uiSrv.URL+"/api/send-file?fileName=broken.bin", bytes.NewReader([]byte("partial")))
+	failResp, err := http.DefaultClient.Do(failReq)
+	if err != nil {
+		t.Fatalf("POST /api/send-file (fail case) failed: %v", err)
+	}
+	var failStaged stagedFileResponse
+	_ = json.NewDecoder(failResp.Body).Decode(&failStaged)
+	failResp.Body.Close()
+
+	state.stagingMu.Lock()
+	failTempPath := state.stagedTransfers[failStaged.ID].TempPath
+	state.stagingMu.Unlock()
+
+	// Drain the file_offer frame.
+	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var drainOffer protocol.ControlFrame
+	_ = wsConn.ReadJSON(&drainOffer)
+
+	if err := wsConn.WriteJSON(protocol.ControlFrame{
+		Type:   "transfer_failed",
+		ID:     failStaged.ID,
+		Reason: "sha256 mismatch",
+	}); err != nil {
+		t.Fatalf("send transfer_failed failed: %v", err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(failTempPath); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(failTempPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected failed staging temp file to be deleted, err=%v", err)
+	}
+	if snap := state.Snapshot(); snap.ActiveTransfer != nil {
+		t.Fatalf("expected ActiveTransfer cleared on transfer_failed, got %+v", snap.ActiveTransfer)
+	}
+
+	// 7. Oversized POST /api/send-file returns 413 Request Entity Too Large.
+	state.MaxUploadBytes = 64
+	tooBigReq, _ := http.NewRequest(http.MethodPost, uiSrv.URL+"/api/send-file?fileName=huge.bin", bytes.NewReader(bytes.Repeat([]byte("A"), 128)))
+	tooBigResp, err := http.DefaultClient.Do(tooBigReq)
+	if err != nil {
+		t.Fatalf("POST /api/send-file (oversized) failed: %v", err)
+	}
+	tooBigResp.Body.Close()
+	if tooBigResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large, got %d", tooBigResp.StatusCode)
 	}
 }

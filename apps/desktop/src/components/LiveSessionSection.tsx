@@ -27,7 +27,7 @@ interface LiveSessionSectionProps {
   draftText: string;
   onDraftTextChange: (value: string) => void;
   onSendText: () => void;
-  onBeamFile: (file: File) => void;
+  onBeamFiles: (files: File[]) => void;
   onTogglePause: () => void;
   onOpenPairing: () => void;
   onCopyItem: (item: TransferHistoryItem) => void;
@@ -46,7 +46,7 @@ export function LiveSessionSection({
   draftText,
   onDraftTextChange,
   onSendText,
-  onBeamFile,
+  onBeamFiles,
   onTogglePause,
   onOpenPairing,
   onCopyItem,
@@ -76,8 +76,8 @@ export function LiveSessionSection({
     e.preventDefault();
     setDragging(false);
     const files = Array.from(e.dataTransfer.files);
-    if (files.length > 0 && files[0]) {
-      onBeamFile(files[0]);
+    if (files.length > 0) {
+      onBeamFiles(files);
     }
   };
 
@@ -215,14 +215,15 @@ export function LiveSessionSection({
             Up to 500 MB streamed directly over mTLS LAN · $0 cloud · zero compression
           </p>
           <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-full bg-[#141416] px-5 py-2 text-xs font-bold text-white transition hover:bg-[#7C3AED]">
-            Pick a file
+            Pick files
             <input
               type="file"
+              multiple
               className="hidden"
               onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) {
-                  onBeamFile(file);
+                const files = Array.from(e.target.files ?? []);
+                if (files.length > 0) {
+                  onBeamFiles(files);
                   e.target.value = "";
                 }
               }}

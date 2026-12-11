@@ -11,6 +11,16 @@ on:
         options:
           - development
           - preview
+      version_name:
+        description: "Optional semantic version name (e.g. 0.2.0)"
+        type: string
+        required: false
+        default: ""
+      version_code:
+        description: "Optional Android versionCode integer (e.g. 2)"
+        type: string
+        required: false
+        default: ""
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -23,6 +33,33 @@ jobs:
     timeout-minutes: 25
 
     steps:
+      - name: Validate & decode Android release keystore
+        if: ${{ inputs.profile == 'preview' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] && missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] && missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "${ANDROID_KEY_ALIAS:-}" ] && missing+=("ANDROID_KEY_ALIAS")
+          [ -z "${ANDROID_KEY_PASSWORD:-}" ] && missing+=("ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required Android release signing secret(s): ${missing[*]}. See docs/release/android-signing.md."
+            exit 1
+          fi
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/flick-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded Android release keystore is empty."
+            exit 1
+          fi
+          echo "FLICK_UPLOAD_STORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -57,28 +94,57 @@ jobs:
         working-directory: apps/mobile
         env:
           CI: "1"
+          FLICK_VERSION_NAME: ${{ inputs.version_name }}
+          FLICK_VERSION_CODE: ${{ inputs.version_code }}
         run: pnpm exec expo prebuild --platform android --clean --no-install
 
       - name: Compile Android APK
         working-directory: apps/mobile/android
         env:
           NODE_ENV: production
+          FLICK_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          FLICK_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          FLICK_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           chmod +x gradlew
+          SHORT_SHA="${GITHUB_SHA::7}"
+          mkdir -p ../dist-apk
+
           if [ "${{ inputs.profile }}" = "preview" ]; then
             ./gradlew assembleRelease --no-daemon
             APK_SRC="app/build/outputs/apk/release/app-release.apk"
+            OUT_NAME="flick.apk"
           else
             ./gradlew assembleDebug --no-daemon
             APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+            OUT_NAME="flick-development-${SHORT_SHA}.apk"
           fi
 
-          SHORT_SHA="${GITHUB_SHA::7}"
-          OUT_NAME="flick-${{ inputs.profile }}-${SHORT_SHA}.apk"
-          mkdir -p ../dist-apk
           cp "$APK_SRC" "../dist-apk/$OUT_NAME"
           echo "APK_PATH=apps/mobile/dist-apk/$OUT_NAME" >> "$GITHUB_ENV"
           echo "ARTIFACT_NAME=flick-${{ inputs.profile }}-${SHORT_SHA}" >> "$GITHUB_ENV"
+
+      - name: Verify release APK signature
+        if: ${{ inputs.profile == 'preview' }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under $SDK_ROOT/build-tools"
+            exit 1
+          fi
+          CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
+          echo "$CERT_OUT"
+          if echo "$CERT_OUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::Release APK is signed with the Android Debug certificate."
+            exit 1
+          fi
+
+      - name: Clean up decoded keystore
+        if: always() && inputs.profile == 'preview'
+        run: rm -f "${RUNNER_TEMP}/flick-release.keystore"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

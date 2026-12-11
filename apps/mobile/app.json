@@ -11,10 +11,12 @@
         {
           "cameraPermission": "Allow Flick to scan your PC's pairing QR code over local Wi-Fi."
         }
-      ]
+      ],
+      "./plugins/with-release-signing"
     ],
     "android": {
       "package": "dev.joshosagie.flick",
+      "versionCode": 1,
       "permissions": [
         "android.permission.INTERNET",
         "android.permission.ACCESS_NETWORK_STATE",

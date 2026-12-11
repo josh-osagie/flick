@@ -1,5 +1,6 @@
 import {
   DEFAULT_LAN_PORT,
+  MAX_HISTORY_ITEMS,
   PROTOCOL_VERSION,
   type ActiveTransfer,
   type PeerConnectionState,
@@ -43,68 +44,28 @@ async function fetchBackend<T>(path: string, init?: RequestInit): Promise<T | nu
   }
 }
 
+function normalizeSnapshot(snapshot: DesktopSnapshot): DesktopSnapshot {
+  return {
+    ...snapshot,
+    history: snapshot.history.slice(0, MAX_HISTORY_ITEMS),
+  };
+}
+
 export async function getDesktopSnapshot(): Promise<DesktopSnapshot> {
   const live = await fetchBackend<DesktopSnapshot>("/snapshot");
   if (live) {
-    return live;
+    return normalizeSnapshot(live);
   }
   return {
     connection: {
-      status: "connected",
-      latencyMs: 3,
-      lanAddress: "192.168.1.42:41731",
-      peer: {
-        deviceId: "pixel-9-pro",
-        deviceName: "Pixel 9 Pro",
-        platform: "android",
-        certFingerprint: "ed25519:7a9f:4c2e:91b0:3d8a",
-        lastKnownIp: "192.168.1.88",
-        lastKnownPort: DEFAULT_LAN_PORT,
-        pairedAtMs: Date.now() - 86_400_000,
-      },
+      status: "unpaired",
+      lanAddress: `127.0.0.1:${DEFAULT_LAN_PORT}`,
     },
     paused: false,
-    saveDir: "C:\\Users\\Joshua Osagie\\Downloads\\Flick",
-    lanIp: "192.168.1.42",
+    saveDir: "",
+    lanIp: "127.0.0.1",
     lanPort: DEFAULT_LAN_PORT,
-    history: [
-      {
-        id: "demo-1",
-        direction: "incoming",
-        kind: "text",
-        peerName: "Pixel 9 Pro",
-        previewText: "https://github.com/josh-osagie — OTP: 849201",
-        sizeBytes: 44,
-        elapsedMs: 6,
-        copiedToClipboard: true,
-        timestampMs: Date.now() - 45_000,
-      },
-      {
-        id: "demo-2",
-        direction: "incoming",
-        kind: "image",
-        peerName: "Pixel 9 Pro",
-        fileName: "screenshot_2026.png",
-        sizeBytes: 1_840_000,
-        savedPath: "C:\\Users\\Joshua Osagie\\Downloads\\Flick\\screenshot_2026.png",
-        elapsedMs: 34,
-        speedBytesPerSec: 54_100_000,
-        copiedToClipboard: true,
-        timestampMs: Date.now() - 240_000,
-      },
-      {
-        id: "demo-3",
-        direction: "outgoing",
-        kind: "file",
-        peerName: "Pixel 9 Pro",
-        fileName: "pitch-deck-v3.pdf",
-        sizeBytes: 14_600_000,
-        elapsedMs: 190,
-        speedBytesPerSec: 76_800_000,
-        copiedToClipboard: false,
-        timestampMs: Date.now() - 900_000,
-      },
-    ],
+    history: [],
   };
 }
 
@@ -119,7 +80,7 @@ export function subscribeDesktopSnapshots(
   const handleSnapshot = (event: MessageEvent<string>) => {
     try {
       const parsed = JSON.parse(event.data) as DesktopSnapshot;
-      onSnapshot(parsed);
+      onSnapshot(normalizeSnapshot(parsed));
     } catch {
       // Ignore malformed SSE frames.
     }
@@ -157,6 +118,12 @@ export async function setSyncPaused(paused: boolean): Promise<void> {
   });
 }
 
+export async function unpairDesktopPeer(): Promise<void> {
+  await fetchBackend<void>("/unpair", {
+    method: "POST",
+  });
+}
+
 export async function sendClipboardText(text: string): Promise<TransferHistoryItem> {
   const live = await fetchBackend<TransferHistoryItem>("/send-text", {
     method: "POST",
@@ -169,7 +136,7 @@ export async function sendClipboardText(text: string): Promise<TransferHistoryIt
     id: crypto.randomUUID(),
     direction: "outgoing",
     kind: "text",
-    peerName: "Pixel 9 Pro",
+    peerName: "Android",
     previewText: text,
     sizeBytes: new TextEncoder().encode(text).length,
     elapsedMs: 4 + Math.floor(Math.random() * 5),

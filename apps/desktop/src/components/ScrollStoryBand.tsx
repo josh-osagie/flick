@@ -99,10 +99,10 @@ export function ScrollStoryBand() {
         {/* Compact, proportionate header + scenario switcher */}
         <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
           <div className="max-w-lg">
-            <p className="font-mono text-[11px] font-semibold tracking-[0.16em] text-[#A78BFA] uppercase">
-              Direct LAN Tunnel
+            <p className="font-hand text-2xl font-bold text-[#A78BFA]">
+              direct LAN tunnel
             </p>
-            <h2 className="mt-2 text-2xl font-bold tracking-tight text-white sm:text-3xl">
+            <h2 className="mt-1 text-2xl font-bold tracking-tight text-white sm:text-3xl">
               Skip the cloud detour.
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-zinc-400">

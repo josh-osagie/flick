@@ -126,6 +126,43 @@ func TestUIHandlerEmbeddedWebUIAndAPIPrecedence(t *testing.T) {
 		}
 	})
 
+	t.Run("allowlisted dev origin http://localhost:1420 succeeds even with Sec-Fetch-Site: cross-site", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/pairing-qr", nil)
+		if err != nil {
+			t.Fatalf("NewRequest failed: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Flick-Client", "1")
+		req.Header.Set("Origin", "http://localhost:1420")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/pairing-qr failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for allowlisted localhost:1420 with Sec-Fetch-Site: cross-site, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("cross-site request without allowlisted origin is still blocked with 403", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/pairing-qr", nil)
+		if err != nil {
+			t.Fatalf("NewRequest failed: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Flick-Client", "1")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/pairing-qr failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-site request without allowlisted origin, got %d", resp.StatusCode)
+		}
+	})
+
 	t.Run("unknown /api route returns 404, not index.html", func(t *testing.T) {
 		resp, err := client.Get(srv.URL + "/api/nonexistent")
 		if err != nil {

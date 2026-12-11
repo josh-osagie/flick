@@ -2547,14 +2547,16 @@ func withLocalCORS(next http.Handler) http.Handler {
 			return
 		}
 
-		if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		origin := r.Header.Get("Origin")
+		allowedOrigin := origin != "" && isAllowedLocalOrigin(origin, r.Host)
+
+		if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") && !allowedOrigin {
 			writeJSON(w, http.StatusForbidden, errorBody{Error: "cross-site request blocked"})
 			return
 		}
 
-		origin := r.Header.Get("Origin")
 		if origin != "" {
-			if !isAllowedLocalOrigin(origin, r.Host) {
+			if !allowedOrigin {
 				writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden origin"})
 				return
 			}

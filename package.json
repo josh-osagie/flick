@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "packageManager": "pnpm@10.0.0",
   "scripts": {
+    "dev": "node ./scripts/dev.mjs",
     "dev:desktop": "pnpm --filter @flick/desktop dev",
     "dev:backend": "pnpm --filter @flick/desktop dev:backend",
     "dev:mobile": "pnpm --filter @flick/mobile start",

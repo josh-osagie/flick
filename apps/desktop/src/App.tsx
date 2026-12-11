@@ -2,10 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence } from "framer-motion";
 import { MAX_HISTORY_ITEMS, type TransferHistoryItem } from "@flick/protocol";
 import {
+  clearTransferHistory,
   copyHistoryItem,
   getDesktopSnapshot,
+  openHistoryFile,
+  rebeamHistoryItem,
   sendClipboardText,
   sendFileToPeer,
+  setAutoStart,
   setSyncPaused,
   subscribeDesktopSnapshots,
   unpairDesktopPeer,
@@ -28,20 +32,61 @@ export function App() {
   const [draftText, setDraftText] = useState("");
   const [showPairing, setShowPairing] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [rebeamedId, setRebeamedId] = useState<string | null>(null);
+  const [historyNotice, setHistoryNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
   const [activeTransfer, setActiveTransfer] = useState<ActiveTransfer | null>(null);
   const [latestPillEvent, setLatestPillEvent] = useState<TransferHistoryItem | null>(null);
   const pillTimerRef = useRef<number | null>(null);
+  const pillHoveredRef = useRef(false);
+  const latestPillEventRef = useRef<TransferHistoryItem | null>(null);
   const lastTopHistoryIdRef = useRef<string | null>(null);
 
-  const flashPill = useCallback((item: TransferHistoryItem) => {
-    setLatestPillEvent(item);
+  const PILL_DISMISS_MS = 2500;
+
+  const clearPillTimer = useCallback(() => {
     if (pillTimerRef.current !== null) {
       window.clearTimeout(pillTimerRef.current);
+      pillTimerRef.current = null;
     }
-    pillTimerRef.current = window.setTimeout(() => {
-      setLatestPillEvent(null);
-    }, 3200);
   }, []);
+
+  const schedulePillDismiss = useCallback(() => {
+    clearPillTimer();
+    if (pillHoveredRef.current) return;
+    pillTimerRef.current = window.setTimeout(() => {
+      latestPillEventRef.current = null;
+      setLatestPillEvent(null);
+      pillTimerRef.current = null;
+    }, PILL_DISMISS_MS);
+  }, [clearPillTimer]);
+
+  const dismissPill = useCallback(() => {
+    clearPillTimer();
+    latestPillEventRef.current = null;
+    setLatestPillEvent(null);
+  }, [clearPillTimer]);
+
+  const flashPill = useCallback(
+    (item: TransferHistoryItem) => {
+      latestPillEventRef.current = item;
+      setLatestPillEvent(item);
+      schedulePillDismiss();
+    },
+    [schedulePillDismiss],
+  );
+
+  const handlePillHoverChange = useCallback(
+    (hovered: boolean) => {
+      pillHoveredRef.current = hovered;
+      if (hovered) {
+        clearPillTimer();
+      } else if (latestPillEventRef.current) {
+        schedulePillDismiss();
+      }
+    },
+    [clearPillTimer, schedulePillDismiss],
+  );
 
   useEffect(() => {
     void getDesktopSnapshot().then((initial) => {
@@ -63,10 +108,23 @@ export function App() {
     });
   }, [flashPill]);
 
+  const showHistoryNotice = useCallback((message: string) => {
+    setHistoryNotice(message);
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setHistoryNotice(null);
+    }, 3000);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (pillTimerRef.current !== null) {
         window.clearTimeout(pillTimerRef.current);
+      }
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
       }
     };
   }, []);
@@ -76,6 +134,18 @@ export function App() {
     const next = !snapshot.paused;
     setSnapshot({ ...snapshot, paused: next });
     await setSyncPaused(next);
+  };
+
+  const handleToggleAutoStart = async () => {
+    if (!snapshot) return;
+    const prev = snapshot.autoStart;
+    const next = !prev;
+    setSnapshot({ ...snapshot, autoStart: next });
+    const res = await setAutoStart(next);
+    if (!res.ok) {
+      setSnapshot((cur) => (cur ? { ...cur, autoStart: prev } : cur));
+      showHistoryNotice(res.error ?? "Could not update Start with Windows setting");
+    }
   };
 
   const handleUnpair = async () => {
@@ -130,9 +200,40 @@ export function App() {
   };
 
   const handleCopy = async (item: TransferHistoryItem) => {
-    await copyHistoryItem(item);
+    const res = await copyHistoryItem(item);
+    if (!res.ok) {
+      showHistoryNotice(res.error ?? "Could not copy item");
+      return;
+    }
     setCopiedId(item.id);
     window.setTimeout(() => setCopiedId((cur) => (cur === item.id ? null : cur)), 1400);
+  };
+
+  const handleOpenFile = async (item: TransferHistoryItem) => {
+    const res = await openHistoryFile(item.id);
+    if (!res.ok) {
+      showHistoryNotice(res.error ?? "File no longer exists on disk");
+    }
+  };
+
+  const handleRebeam = async (item: TransferHistoryItem) => {
+    const res = await rebeamHistoryItem(item.id);
+    if (!res.ok) {
+      showHistoryNotice(res.error ?? "Could not re-beam item");
+      return;
+    }
+    setRebeamedId(item.id);
+    window.setTimeout(() => setRebeamedId((cur) => (cur === item.id ? null : cur)), 1400);
+  };
+
+  const handleClearHistory = async () => {
+    const res = await clearTransferHistory();
+    if (!res.ok) {
+      showHistoryNotice(res.error ?? "Could not clear history");
+      return;
+    }
+    lastTopHistoryIdRef.current = null;
+    setSnapshot((prev) => (prev ? { ...prev, history: [] } : prev));
   };
 
   const rawActiveTransfer = snapshot?.activeTransfer ?? activeTransfer;
@@ -152,7 +253,10 @@ export function App() {
           activeTransfer={effectiveActiveTransfer}
           latestEvent={latestPillEvent}
           paused={snapshot?.paused ?? false}
-          onDismiss={() => setLatestPillEvent(null)}
+          onDismiss={dismissPill}
+          onCopyItem={(item) => void handleCopy(item)}
+          onOpenFile={(item) => void handleOpenFile(item)}
+          onHoverChange={handlePillHoverChange}
         />
       </div>
     );
@@ -173,13 +277,20 @@ export function App() {
           onSendText={() => void handleSendText()}
           onBeamFiles={(files) => void handleBeamFiles(files)}
           onTogglePause={() => void handleTogglePause()}
+          onToggleAutoStart={() => void handleToggleAutoStart()}
           onOpenPairing={() => setShowPairing(true)}
           onUnpair={() => void handleUnpair()}
           onCopyItem={(item) => void handleCopy(item)}
+          onOpenFile={(item) => void handleOpenFile(item)}
+          onRebeamItem={(item) => void handleRebeam(item)}
+          onClearHistory={() => void handleClearHistory()}
           copiedId={copiedId}
+          rebeamedId={rebeamedId}
+          historyNotice={historyNotice}
           activeTransfer={effectiveActiveTransfer}
           latestPillEvent={latestPillEvent}
-          onDismissPill={() => setLatestPillEvent(null)}
+          onDismissPill={dismissPill}
+          onPillHoverChange={handlePillHoverChange}
           onBackToLanding={() => navigate("landing")}
         />
       )}

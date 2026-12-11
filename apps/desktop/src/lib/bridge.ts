@@ -3,22 +3,12 @@ import {
   MAX_HISTORY_ITEMS,
   PROTOCOL_VERSION,
   type ActiveTransfer,
-  type PeerConnectionState,
+  type DesktopSnapshot,
   type QrPairingPayload,
   type TransferHistoryItem,
 } from "@flick/protocol";
 
-export type { ActiveTransfer };
-
-export interface DesktopSnapshot {
-  connection: PeerConnectionState;
-  paused: boolean;
-  saveDir: string;
-  lanIp: string;
-  lanPort: number;
-  history: TransferHistoryItem[];
-  activeTransfer?: ActiveTransfer | null;
-}
+export type { ActiveTransfer, DesktopSnapshot };
 
 const FLICKD_API_BASE = "http://127.0.0.1:41732/api";
 
@@ -30,6 +20,7 @@ async function fetchBackend<T>(path: string, init?: RequestInit): Promise<T | nu
       ...init,
       headers: {
         "Content-Type": "application/json",
+        "X-Flick-Client": "1",
         ...(init?.headers ?? {}),
       },
       signal: controller.signal,
@@ -47,6 +38,7 @@ async function fetchBackend<T>(path: string, init?: RequestInit): Promise<T | nu
 function normalizeSnapshot(snapshot: DesktopSnapshot): DesktopSnapshot {
   return {
     ...snapshot,
+    autoStart: Boolean(snapshot.autoStart),
     history: snapshot.history.slice(0, MAX_HISTORY_ITEMS),
   };
 }
@@ -62,6 +54,7 @@ export async function getDesktopSnapshot(): Promise<DesktopSnapshot> {
       lanAddress: `127.0.0.1:${DEFAULT_LAN_PORT}`,
     },
     paused: false,
+    autoStart: false,
     saveDir: "",
     lanIp: "127.0.0.1",
     lanPort: DEFAULT_LAN_PORT,
@@ -118,6 +111,10 @@ export async function setSyncPaused(paused: boolean): Promise<void> {
   });
 }
 
+export async function setAutoStart(enabled: boolean): Promise<ActionResult> {
+  return postHistoryAction("/autostart", { enabled });
+}
+
 export async function unpairDesktopPeer(): Promise<void> {
   await fetchBackend<void>("/unpair", {
     method: "POST",
@@ -163,6 +160,7 @@ export async function sendFileToPeer(file: File): Promise<StagedFileResponse | n
       method: "POST",
       headers: {
         "Content-Type": "application/octet-stream",
+        "X-Flick-Client": "1",
       },
       body: file,
     });
@@ -173,12 +171,68 @@ export async function sendFileToPeer(file: File): Promise<StagedFileResponse | n
   }
 }
 
-export async function copyHistoryItem(item: TransferHistoryItem): Promise<void> {
-  await fetchBackend<void>("/copy", {
-    method: "POST",
-    body: JSON.stringify({ id: item.id }),
-  });
-  if (item.previewText && navigator.clipboard) {
-    await navigator.clipboard.writeText(item.previewText);
+export interface ActionResult {
+  ok: boolean;
+  error?: string;
+}
+
+async function postHistoryAction(path: string, body?: Record<string, unknown>, method: "POST" | "DELETE" = "POST"): Promise<ActionResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetch(`${FLICKD_API_BASE}${path}`, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Flick-Client": "1",
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+    if (res.ok) {
+      return { ok: true };
+    }
+    let message = `Request failed (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) {
+        message = data.error;
+      }
+    } catch {
+      // Ignore JSON parse errors on error response.
+    }
+    return { ok: false, error: message };
+  } catch {
+    return { ok: false, error: "Could not reach Flick desktop service" };
+  } finally {
+    clearTimeout(timeout);
   }
+}
+
+export async function copyHistoryItem(item: TransferHistoryItem): Promise<ActionResult> {
+  const result = await postHistoryAction("/copy", { id: item.id });
+  if (result.ok && item.previewText && navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(item.previewText);
+    } catch {
+      // Native backend already wrote to OS clipboard.
+    }
+  }
+  return result;
+}
+
+export async function revealHistoryItem(id: string): Promise<ActionResult> {
+  return postHistoryAction("/reveal", { id });
+}
+
+export async function openHistoryFile(id: string): Promise<ActionResult> {
+  return postHistoryAction("/open-file", { id });
+}
+
+export async function rebeamHistoryItem(id: string): Promise<ActionResult> {
+  return postHistoryAction("/rebeam", { id });
+}
+
+export async function clearTransferHistory(): Promise<ActionResult> {
+  return postHistoryAction("/history", undefined, "DELETE");
 }

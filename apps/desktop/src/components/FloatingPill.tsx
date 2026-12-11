@@ -9,7 +9,9 @@ interface FloatingPillProps {
   latestEvent: TransferHistoryItem | null;
   paused: boolean;
   onDismiss: () => void;
-  onCopyLatest?: () => void;
+  onCopyItem?: (item: TransferHistoryItem) => void;
+  onOpenFile?: (item: TransferHistoryItem) => void;
+  onHoverChange?: (hovered: boolean) => void;
 }
 
 export function FloatingPill({
@@ -17,15 +19,29 @@ export function FloatingPill({
   latestEvent,
   paused,
   onDismiss,
-  onCopyLatest,
+  onCopyItem,
+  onOpenFile,
+  onHoverChange,
 }: FloatingPillProps) {
   const mode = activeTransfer ? "transferring" : latestEvent ? "landed" : "idle";
+  const hasSavedFile = Boolean(
+    latestEvent &&
+      (latestEvent.kind === "file" || latestEvent.kind === "image") &&
+      latestEvent.savedPath,
+  );
+  const canCopy = Boolean(
+    latestEvent &&
+      onCopyItem &&
+      (latestEvent.previewText || latestEvent.savedPath),
+  );
 
   return (
     <div className="pointer-events-none flex items-center justify-center px-4">
       <motion.div
         layout
         transition={{ type: "spring", ...springs.pillMorph }}
+        onMouseEnter={() => onHoverChange?.(true)}
+        onMouseLeave={() => onHoverChange?.(false)}
         className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-white/15 bg-[#141416]/95 px-4 py-2 text-[#FAF9F5] shadow-[0_14px_36px_rgba(20,20,22,0.38)] backdrop-blur-md"
       >
         <AnimatePresence mode="wait" initial={false}>
@@ -37,7 +53,7 @@ export function FloatingPill({
               exit={{ opacity: 0, scale: 0.94 }}
               className="flex items-center gap-3"
             >
-              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#7C3AED] text-white">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#7C3AED] text-white">
                 <BoltDoodle className="h-3.5 w-3.5" />
               </span>
               <div className="flex flex-col leading-tight">
@@ -60,16 +76,16 @@ export function FloatingPill({
               initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
-              className="flex items-center gap-2.5"
+              className="flex items-center gap-2"
             >
-              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#10B981] text-[#141416]">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#10B981] text-[#141416]">
                 {latestEvent.direction === "incoming" ? (
                   <MagnetDoodle className="h-3.5 w-3.5" />
                 ) : (
                   <PaperPlaneDoodle className="h-3.5 w-3.5" />
                 )}
               </span>
-              <span className="max-w-[320px] truncate text-xs font-medium text-zinc-100">
+              <span className="max-w-[280px] truncate text-xs font-medium text-zinc-100">
                 {getTransferQuip({
                   direction: latestEvent.direction,
                   kind: latestEvent.kind,
@@ -79,15 +95,28 @@ export function FloatingPill({
                   elapsedMs: latestEvent.elapsedMs,
                 })}
               </span>
-              {onCopyLatest && latestEvent.previewText && (
-                <button
-                  type="button"
-                  onClick={onCopyLatest}
-                  className="cursor-pointer rounded-full bg-[#7C3AED] px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-[#8B5CF6]"
-                >
-                  Copy
-                </button>
-              )}
+
+              <div className="flex items-center gap-1.5 pl-0.5">
+                {canCopy && onCopyItem && (
+                  <button
+                    type="button"
+                    onClick={() => onCopyItem(latestEvent)}
+                    className="cursor-pointer rounded-full bg-[#7C3AED] px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-[#8B5CF6]"
+                  >
+                    Copy
+                  </button>
+                )}
+                {hasSavedFile && onOpenFile && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenFile(latestEvent)}
+                    className="cursor-pointer rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-zinc-100 transition hover:bg-white/20"
+                  >
+                    Open
+                  </button>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={onDismiss}

@@ -5,16 +5,19 @@ interface ConnectedDevicesCardProps {
   snapshot: DesktopSnapshot | null;
   onOpenPairing: () => void;
   onUnpair: () => void;
+  onToggleAutoStart?: () => void;
 }
 
 export function ConnectedDevicesCard({
   snapshot,
   onOpenPairing,
   onUnpair,
+  onToggleAutoStart,
 }: ConnectedDevicesCardProps) {
   const peer = snapshot?.connection.peer;
   const isConnected = snapshot?.connection.status === "connected";
   const isPaused = snapshot?.paused ?? false;
+  const autoStart = snapshot?.autoStart ?? false;
   const latencyMs = snapshot?.connection.latencyMs;
 
   return (
@@ -143,6 +146,27 @@ export function ConnectedDevicesCard({
             </span>
             <span className="truncate text-stone-700">Downloads/Flick</span>
           </div>
+          {onToggleAutoStart && (
+            <div className="mt-2 flex items-center justify-between gap-2 border-t border-stone-100 pt-2.5 font-sans">
+              <span className="text-xs font-medium text-stone-600">Start with Windows</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoStart}
+                aria-label="Start with Windows"
+                onClick={onToggleAutoStart}
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                  autoStart ? "bg-[#7C3AED]" : "bg-stone-300"
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                    autoStart ? "translate-x-4.5" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </aside>

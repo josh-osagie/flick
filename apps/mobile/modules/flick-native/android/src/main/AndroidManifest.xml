@@ -5,14 +5,17 @@
         <!-- Option 1: Native Android text-selection action (Copy | Share | Flick) -->
         <activity
             android:name="dev.joshosagie.flick.native.FlickProcessTextActivity"
-            android:label="Flick"
+            android:label="⚡ Flick"
+            android:icon="@drawable/ic_flick_bolt"
             android:exported="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:taskAffinity=""
             android:finishOnTaskLaunch="true">
-            <intent-filter>
+            <intent-filter
+                android:priority="999"
+                android:icon="@drawable/ic_flick_bolt">
                 <action android:name="android.intent.action.PROCESS_TEXT" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
@@ -23,6 +26,7 @@
         <activity
             android:name="dev.joshosagie.flick.native.FlickShareActivity"
             android:label="Flick"
+            android:icon="@drawable/ic_flick_bolt"
             android:exported="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:excludeFromRecents="true"

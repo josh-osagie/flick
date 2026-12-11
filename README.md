@@ -14,6 +14,22 @@ Copy text or a screenshot on one device, and press `Ctrl+V` on the other. Beam f
 
 ---
 
+## Download
+
+Get the latest prebuilt release for Windows and Android — no developer tools required:
+
+- **Windows 10/11 (x64):** [Download `Flick-Setup.exe`](https://github.com/josh-osagie/flick/releases/latest/download/Flick-Setup.exe)
+- **Android 10+:** [Download `flick.apk`](https://github.com/josh-osagie/flick/releases/latest/download/flick.apk)
+- **All releases & SHA-256 checksums:** [GitHub Releases](https://github.com/josh-osagie/flick/releases)
+
+### Install in 3 steps
+
+1. **Install on Windows:** Run `Flick-Setup.exe`. The installer places Flick in your system tray, configures Windows Firewall rules for Private networks (TCP/UDP `41731`), and can optionally start Flick on login.
+2. **Install on Android:** Download `flick.apk` on your phone and tap to install (enable **Install unknown apps** for your browser if prompted).
+3. **Scan QR to pair:** Make sure both devices are on the same Wi-Fi network, click **Pair Device** in Flick on Windows, and scan the QR code from the Android app.
+
+---
+
 ## Why Flick?
 
 Apple ships this experience built-in between Mac and iPhone (Universal Clipboard + AirDrop), but Windows and Android have no universal built-in equivalent. Existing Windows/Android alternatives typically require Microsoft or Google accounts, restrict clipboard sync to select OEM phones, route data through cloud servers, or split clipboard and file transfers across clunky separate tools.
@@ -28,7 +44,7 @@ Flick brings that seamless local workflow to any Android phone and Windows PC di
 
 ---
 
-## Quick Start
+## Developer / Build from Source
 
 ### Prerequisites
 
@@ -41,7 +57,7 @@ Flick brings that seamless local workflow to any Android phone and Windows PC di
 ### 1. Install dependencies
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/josh-osagie/flick.git
 cd flick
 pnpm install
 ```
@@ -241,7 +257,16 @@ flick/
 | `pnpm dev:mobile` | Start Expo Metro bundler for development-profile APKs |
 | `pnpm typecheck` | Run TypeScript typechecking across all workspace packages |
 | `pnpm build` | Build all TypeScript/Vite workspace packages |
+| `pnpm build:site` | Build the static marketing/download site (`VITE_SITE_MODE=marketing`) |
+| `pnpm build:windows` | Embed the desktop UI and compile standalone `apps/desktop/backend/bin/flick.exe` |
+| `pnpm build:installer` | Build `flick.exe` and compile `apps/desktop/backend/bin/Flick-Setup.exe` via Inno Setup 6 |
 | `go test ./...` | Run the Go backend test suite (run inside `apps/desktop/backend`) |
+
+### Release & Packaging Docs
+
+- [Windows Installer (`Flick-Setup.exe`)](docs/release/windows-installer.md) — local and CI Inno Setup 6 builds, firewall rules, and upgrade/uninstall behavior.
+- [Android Release APK Signing](docs/release/android-signing.md) — release keystore generation, GitHub Actions secrets, and `apksigner` verification.
+- Public releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml) whenever a `v*` tag is pushed, publishing `Flick-Setup.exe`, `flick.apk`, and `SHA256SUMS.txt` to GitHub Releases.
 
 ### Network Ports & Endpoints
 

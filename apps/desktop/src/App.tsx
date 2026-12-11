@@ -183,19 +183,47 @@ export function App() {
   };
 
   const handleBeamFiles = async (files: File[]) => {
+    const peerConnected = snapshot?.connection.status === "connected";
+    const peerName = snapshot?.connection.peer?.deviceName ?? "your phone";
+
     for (const file of files) {
       const localId = crypto.randomUUID();
       setActiveTransfer({
         id: localId,
         direction: "outgoing",
-        label: `beaming ${file.name}…`,
+        label: `Staging ${file.name}…`,
         progress: 0,
         speedBytesPerSec: 0,
         bytesTransferred: 0,
         totalBytes: file.size,
       });
-      await sendFileToPeer(file);
-      setActiveTransfer((cur) => (cur?.id === localId ? null : cur));
+
+      const staged = await sendFileToPeer(file);
+      if (!staged) {
+        setActiveTransfer((cur) => (cur?.id === localId ? null : cur));
+        showHistoryNotice(`Could not send ${file.name} — check file size (max 500 MB) and that flickd is running`);
+        continue;
+      }
+
+      if (peerConnected) {
+        setActiveTransfer((cur) =>
+          cur?.id === localId
+            ? {
+                id: staged.id,
+                direction: "outgoing",
+                label: `Sending ${staged.fileName} to ${peerName}…`,
+                progress: 0,
+                speedBytesPerSec: 0,
+                bytesTransferred: 0,
+                totalBytes: staged.sizeBytes,
+              }
+            : cur,
+        );
+        showHistoryNotice(`Offered ${staged.fileName} to ${peerName}`);
+      } else {
+        setActiveTransfer((cur) => (cur?.id === localId ? null : cur));
+        showHistoryNotice(`Queued ${staged.fileName} — open Flick on ${peerName} to start transfer`);
+      }
     }
   };
 

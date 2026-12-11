@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -35,7 +36,76 @@ type errorBody struct {
 	Error string `json:"error"`
 }
 
-var errFileTooLarge = errors.New("file exceeds maximum allowed size")
+var (
+	errFileTooLarge       = errors.New("file exceeds maximum allowed size")
+	errPathOutsideSaveDir = errors.New("path is outside save directory")
+)
+
+var blockedExecutableExts = map[string]struct{}{
+	".exe": {}, ".bat": {}, ".cmd": {}, ".com": {}, ".msi": {},
+	".ps1": {}, ".vbs": {}, ".js": {}, ".jse": {}, ".wsf": {},
+	".wsh": {}, ".scr": {}, ".lnk": {}, ".pif": {}, ".hta": {},
+}
+
+func isBlockedExecutableExt(path string) bool {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(path)))
+	_, blocked := blockedExecutableExts[ext]
+	return blocked
+}
+
+func isWindowsReservedName(upper string) bool {
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveContainedPath(baseDir, candidate string) (string, error) {
+	if strings.TrimSpace(baseDir) == "" || strings.TrimSpace(candidate) == "" {
+		return "", errPathOutsideSaveDir
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		realBase = absBase
+	}
+
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	realCandidate, err := filepath.EvalSymlinks(absCandidate)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			checkTarget := absCandidate
+			if realParent, pErr := filepath.EvalSymlinks(filepath.Dir(absCandidate)); pErr == nil {
+				checkTarget = filepath.Join(realParent, filepath.Base(absCandidate))
+			}
+			rel, relErr := filepath.Rel(realBase, checkTarget)
+			if relErr != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+				return "", errPathOutsideSaveDir
+			}
+			return "", os.ErrNotExist
+		}
+		return "", err
+	}
+
+	rel, err := filepath.Rel(realBase, realCandidate)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", errPathOutsideSaveDir
+	}
+	return absCandidate, nil
+}
 
 type stagedTransfer struct {
 	ID                  string
@@ -75,12 +145,17 @@ type AppState struct {
 	MaxUploadBytes    int64
 	Clipboard         clipboard.Engine
 	RevealFile        func(path string) error
+	OpenFile          func(path string) error
+	GetAutoStart      func() bool
+	SetAutoStart      func(enabled bool) error
 	Logger            *slog.Logger
 
-	mu              sync.RWMutex
-	uploadMu        sync.Mutex
-	stagingMu       sync.Mutex
-	stagedTransfers map[string]*stagedTransfer
+	mu               sync.RWMutex
+	uploadMu         sync.Mutex
+	stagingMu        sync.Mutex
+	historyPersistMu sync.Mutex
+	historyPath      string
+	stagedTransfers  map[string]*stagedTransfer
 	paused          bool
 	pairedPeer     *protocol.PairedPeer
 	latencyMs      *int64
@@ -123,6 +198,7 @@ func NewAppState(lanIP string, lanPort int, configDir, saveDir string) (*AppStat
 		return nil, fmt.Errorf("failed to initialize persistent Ed25519 identity: %w", err)
 	}
 	trustStore := crypto.LoadPeerTrustStore(configDir)
+	persistedHistory := loadTransferHistory(configDir)
 
 	return &AppState{
 		DeviceID:        identity.DeviceID,
@@ -140,9 +216,11 @@ func NewAppState(lanIP string, lanPort int, configDir, saveDir string) (*AppStat
 		MaxUploadBytes:    protocol.MaxFileBytes,
 		Clipboard:         clipboard.New(),
 		RevealFile:        defaultRevealFile,
+		OpenFile:          defaultOpenFile,
 		Logger:            slog.Default(),
+		historyPath:       filepath.Join(configDir, transferHistoryFile),
 		pairedPeer:        trustStore.PrimaryPeer(),
-		history:           make([]protocol.TransferHistoryItem, 0),
+		history:           persistedHistory,
 		stagedTransfers:   make(map[string]*stagedTransfer),
 		echoGuard:         protocol.NewEchoGuard(protocol.EchoSuppressionTTL),
 		subscribers:       make(map[chan string]struct{}),
@@ -214,6 +292,11 @@ func (s *AppState) Snapshot() protocol.DesktopSnapshot {
 		status = "searching"
 	}
 
+	autoStart := false
+	if s.GetAutoStart != nil {
+		autoStart = s.GetAutoStart()
+	}
+
 	return protocol.DesktopSnapshot{
 		Connection: protocol.PeerConnectionState{
 			Status:     status,
@@ -222,6 +305,7 @@ func (s *AppState) Snapshot() protocol.DesktopSnapshot {
 			LANAddress: fmt.Sprintf("%s:%d", s.LANIP, s.LANPort),
 		},
 		Paused:         paused,
+		AutoStart:      autoStart,
 		SaveDir:        s.SaveDir,
 		LANIP:          s.LANIP,
 		LANPort:        s.LANPort,
@@ -377,6 +461,17 @@ func (s *AppState) IsPaused() bool {
 	return s.paused
 }
 
+func (s *AppState) SetAutoStartEnabled(enabled bool) error {
+	if s.SetAutoStart != nil {
+		if err := s.SetAutoStart(enabled); err != nil {
+			return err
+		}
+	}
+	s.logger("flickd").Info("auto-start setting updated", "enabled", enabled)
+	s.notifyUI()
+	return nil
+}
+
 // HandleLocalClipboardChange processes an OS clipboard update event.
 // Sensitive items, empty payloads, paused state, and EchoGuard-suppressed hashes are never synced.
 func (s *AppState) HandleLocalClipboardChange(ev clipboard.Event) (protocol.TransferHistoryItem, bool) {
@@ -463,8 +558,39 @@ func (s *AppState) prependHistory(item protocol.TransferHistoryItem) {
 	if len(s.history) > protocol.MaxHistoryItems {
 		s.history = s.history[:protocol.MaxHistoryItems]
 	}
+	snapshot := make([]protocol.TransferHistoryItem, len(s.history))
+	copy(snapshot, s.history)
+	historyPath := s.historyPath
 	s.mu.Unlock()
+
+	if historyPath != "" {
+		s.historyPersistMu.Lock()
+		err := persistTransferHistory(historyPath, snapshot)
+		s.historyPersistMu.Unlock()
+		if err != nil {
+			s.logger("history").Warn("failed to persist transfer history", "err", err)
+		}
+	}
 	s.notifyUI()
+}
+
+func (s *AppState) ClearHistory() error {
+	s.mu.Lock()
+	s.history = make([]protocol.TransferHistoryItem, 0)
+	historyPath := s.historyPath
+	s.mu.Unlock()
+
+	if historyPath != "" {
+		s.historyPersistMu.Lock()
+		err := persistTransferHistory(historyPath, []protocol.TransferHistoryItem{})
+		s.historyPersistMu.Unlock()
+		if err != nil {
+			s.logger("history").Warn("failed to clear persisted transfer history", "err", err)
+			return err
+		}
+	}
+	s.notifyUI()
+	return nil
 }
 
 func (s *AppState) SendText(text string) protocol.TransferHistoryItem {
@@ -586,10 +712,15 @@ func (s *AppState) UIHandler() http.Handler {
 	mux.HandleFunc("POST /api/pairing-qr", s.handleAPIPairingQR)
 	mux.HandleFunc("POST /api/unpair", s.handleAPIUnpair)
 	mux.HandleFunc("POST /api/pause", s.handleAPIPause)
+	mux.HandleFunc("POST /api/autostart", s.handleAPIAutoStart)
 	mux.HandleFunc("POST /api/send-text", s.handleAPISendText)
 	mux.HandleFunc("POST /api/send-file", s.handleAPISendFile)
 	mux.HandleFunc("POST /api/copy", s.handleAPICopy)
+	mux.HandleFunc("POST /api/open-file", s.handleAPIOpenFile)
 	mux.HandleFunc("POST /api/reveal", s.handleAPIReveal)
+	mux.HandleFunc("POST /api/rebeam", s.handleAPIRebeam)
+	mux.HandleFunc("DELETE /api/history", s.handleAPIClearHistory)
+	mux.HandleFunc("POST /api/history/clear", s.handleAPIClearHistory)
 	return withLocalCORS(mux)
 }
 
@@ -680,6 +811,18 @@ func (s *AppState) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := protocol.NowMs()
+	if strings.TrimSpace(req.PairingToken) == "" {
+		pairLog.Warn("pairing rejected", "remote", remoteIP, "reason", crypto.ErrInvalidToken.Error())
+		writeJSON(w, http.StatusUnauthorized, errorBody{Error: crypto.ErrInvalidToken.Error()})
+		return
+	}
+	if err := s.PairingTokens.ValidateToken(req.PairingToken, now); err != nil {
+		pairLog.Warn("pairing rejected", "remote", remoteIP, "reason", err.Error())
+		writeJSON(w, http.StatusUnauthorized, errorBody{Error: err.Error()})
+		return
+	}
+
 	certDER, err := crypto.ParseCertPEMDER(req.CertPEM)
 	if err != nil {
 		pairLog.Warn("pairing rejected", "remote", remoteIP, "reason", "invalid_cert", "err", err)
@@ -687,7 +830,6 @@ func (s *AppState) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := protocol.NowMs()
 	if err := s.PairingTokens.ConsumeToken(req.PairingToken, now); err != nil {
 		pairLog.Warn("pairing rejected", "remote", remoteIP, "reason", err.Error())
 		writeJSON(w, http.StatusUnauthorized, errorBody{Error: err.Error()})
@@ -1126,6 +1268,13 @@ func SanitizeFileName(raw string) string {
 
 	if cleaned == "" || cleaned == "." || cleaned == ".." {
 		return "flick_file.bin"
+	}
+	stem := cleaned
+	if dotIdx := strings.IndexByte(stem, '.'); dotIdx >= 0 {
+		stem = stem[:dotIdx]
+	}
+	if isWindowsReservedName(strings.ToUpper(strings.TrimRight(stem, " "))) {
+		cleaned = "_" + cleaned
 	}
 	return cleaned
 }
@@ -1779,7 +1928,7 @@ func (s *AppState) handleOutgoingTransferComplete(peer protocol.PairedPeer, fram
 		PeerName:          peer.DeviceName,
 		FileName:          tr.FileName,
 		SizeBytes:         tr.SizeBytes,
-		SavedPath:         frame.SavedPath,
+		SavedPath:         "",
 		ElapsedMs:         elapsedMs,
 		SpeedBytesPerSec:  &speed,
 		CopiedToClipboard: frame.CopiedToClipboard,
@@ -1890,6 +2039,21 @@ func (s *AppState) handleAPIPause(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *AppState) handleAPIAutoStart(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid JSON body"})
+		return
+	}
+	if err := s.SetAutoStartEnabled(body.Enabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to update Start with Windows setting"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *AppState) handleAPISendText(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Text string `json:"text"`
@@ -1972,10 +2136,24 @@ func (s *AppState) handleAPICopy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if found.Kind == "image" && found.SavedPath != "" {
+		safePath, pathErr := resolveContainedPath(s.SaveDir, found.SavedPath)
+		if pathErr != nil {
+			if errors.Is(pathErr, os.ErrNotExist) {
+				writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+				return
+			}
+			writeJSON(w, http.StatusForbidden, errorBody{Error: "file path is outside the Flick save directory"})
+			return
+		}
+		info, statErr := os.Stat(safePath)
+		if statErr != nil || info.IsDir() {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
 		if s.Clipboard != nil {
 			copiedImage := false
-			if info, err := os.Stat(found.SavedPath); err == nil && info.Size() > 0 && info.Size() <= protocol.MaxInlineImageBytes {
-				if rawBytes, err := os.ReadFile(found.SavedPath); err == nil {
+			if info.Size() > 0 && info.Size() <= protocol.MaxInlineImageBytes {
+				if rawBytes, err := os.ReadFile(safePath); err == nil {
 					if pngBytes, err := clipboard.EncodeImageAsPNG(rawBytes); err == nil && len(pngBytes) > 0 {
 						s.echoGuard.MarkReceived(protocol.SHA256Hex(rawBytes))
 						s.echoGuard.MarkReceived(protocol.SHA256Hex(pngBytes))
@@ -1986,7 +2164,7 @@ func (s *AppState) handleAPICopy(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if !copiedImage {
-				if err := s.Clipboard.WriteFiles([]string{found.SavedPath}); err != nil {
+				if err := s.Clipboard.WriteFiles([]string{safePath}); err != nil {
 					writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to write image to clipboard"})
 					return
 				}
@@ -1997,8 +2175,21 @@ func (s *AppState) handleAPICopy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if found.Kind == "file" && found.SavedPath != "" {
+		safePath, pathErr := resolveContainedPath(s.SaveDir, found.SavedPath)
+		if pathErr != nil {
+			if errors.Is(pathErr, os.ErrNotExist) {
+				writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+				return
+			}
+			writeJSON(w, http.StatusForbidden, errorBody{Error: "file path is outside the Flick save directory"})
+			return
+		}
+		if info, statErr := os.Stat(safePath); statErr != nil || info.IsDir() {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
 		if s.Clipboard != nil {
-			if err := s.Clipboard.WriteFiles([]string{found.SavedPath}); err != nil {
+			if err := s.Clipboard.WriteFiles([]string{safePath}); err != nil {
 				writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to write file to clipboard"})
 				return
 			}
@@ -2023,6 +2214,68 @@ func (s *AppState) handleAPICopy(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to write to clipboard"})
 			return
 		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *AppState) handleAPIOpenFile(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid JSON body"})
+		return
+	}
+	id := strings.TrimSpace(body.ID)
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "id is required"})
+		return
+	}
+
+	s.mu.RLock()
+	var found *protocol.TransferHistoryItem
+	for i := range s.history {
+		if s.history[i].ID == id {
+			itemCopy := s.history[i]
+			found = &itemCopy
+			break
+		}
+	}
+	s.mu.RUnlock()
+
+	if found == nil {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "history item not found"})
+		return
+	}
+	if strings.TrimSpace(found.SavedPath) == "" {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "history item has no saved file"})
+		return
+	}
+	safePath, pathErr := resolveContainedPath(s.SaveDir, found.SavedPath)
+	if pathErr != nil {
+		if errors.Is(pathErr, os.ErrNotExist) {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
+		writeJSON(w, http.StatusForbidden, errorBody{Error: "file path is outside the Flick save directory"})
+		return
+	}
+	if isBlockedExecutableExt(safePath) {
+		writeJSON(w, http.StatusForbidden, errorBody{Error: "opening executable files is blocked for safety"})
+		return
+	}
+	if info, err := os.Stat(safePath); err != nil || info.IsDir() {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+		return
+	}
+
+	openFile := s.OpenFile
+	if openFile == nil {
+		openFile = defaultOpenFile
+	}
+	if err := openFile(safePath); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to open file"})
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -2060,7 +2313,16 @@ func (s *AppState) handleAPIReveal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, errorBody{Error: "history item has no saved file"})
 		return
 	}
-	if _, err := os.Stat(found.SavedPath); err != nil {
+	safePath, pathErr := resolveContainedPath(s.SaveDir, found.SavedPath)
+	if pathErr != nil {
+		if errors.Is(pathErr, os.ErrNotExist) {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
+		writeJSON(w, http.StatusForbidden, errorBody{Error: "file path is outside the Flick save directory"})
+		return
+	}
+	if _, err := os.Stat(safePath); err != nil {
 		writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
 		return
 	}
@@ -2069,8 +2331,188 @@ func (s *AppState) handleAPIReveal(w http.ResponseWriter, r *http.Request) {
 	if reveal == nil {
 		reveal = defaultRevealFile
 	}
-	if err := reveal(found.SavedPath); err != nil {
+	if err := reveal(safePath); err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to reveal file in explorer"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *AppState) handleAPIRebeam(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid JSON body"})
+		return
+	}
+	id := strings.TrimSpace(body.ID)
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "id is required"})
+		return
+	}
+
+	s.mu.RLock()
+	var found *protocol.TransferHistoryItem
+	for i := range s.history {
+		if s.history[i].ID == id {
+			itemCopy := s.history[i]
+			found = &itemCopy
+			break
+		}
+	}
+	s.mu.RUnlock()
+
+	if found == nil {
+		writeJSON(w, http.StatusNotFound, errorBody{Error: "history item not found"})
+		return
+	}
+
+	switch found.Kind {
+	case "text":
+		if found.PreviewText == "" {
+			writeJSON(w, http.StatusBadRequest, errorBody{Error: "history item has no text to re-beam"})
+			return
+		}
+		newItem := s.SendText(found.PreviewText)
+		writeJSON(w, http.StatusOK, newItem)
+		return
+
+	case "image":
+		savedPath := strings.TrimSpace(found.SavedPath)
+		if savedPath == "" {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
+		safePath, pathErr := resolveContainedPath(s.SaveDir, savedPath)
+		if pathErr != nil {
+			if errors.Is(pathErr, os.ErrNotExist) {
+				writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+				return
+			}
+			writeJSON(w, http.StatusForbidden, errorBody{Error: "file path is outside the Flick save directory"})
+			return
+		}
+		info, err := os.Stat(safePath)
+		if err != nil || info.IsDir() {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
+
+		fileName := strings.TrimSpace(found.FileName)
+		if fileName == "" {
+			fileName = filepath.Base(safePath)
+		}
+		mimeType := mime.TypeByExtension(filepath.Ext(fileName))
+		if mimeType == "" {
+			mimeType = "image/png"
+		}
+
+		if info.Size() <= protocol.MaxInlineImageBytes {
+			rawBytes, readErr := os.ReadFile(safePath)
+			if readErr != nil {
+				writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+				return
+			}
+			sendBytes := rawBytes
+			sendMime := mimeType
+			if pngBytes, pngErr := clipboard.EncodeImageAsPNG(rawBytes); pngErr == nil && len(pngBytes) > 0 {
+				sendBytes = pngBytes
+				sendMime = "image/png"
+			}
+			newItem := s.SendImage(sendBytes, sendMime, fileName)
+			writeJSON(w, http.StatusOK, newItem)
+			return
+		}
+
+		f, openErr := os.Open(safePath)
+		if openErr != nil {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
+		defer f.Close()
+
+		staged, stageErr := s.stageOutgoingFile(f, fileName, mimeType, true)
+		if stageErr != nil {
+			if errors.Is(stageErr, errFileTooLarge) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, errorBody{Error: "file exceeds maximum allowed size"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to stage outgoing image"})
+			return
+		}
+		writeJSON(w, http.StatusAccepted, stagedFileResponse{
+			ID:        staged.ID,
+			FileName:  staged.FileName,
+			MimeType:  staged.MimeType,
+			SizeBytes: staged.SizeBytes,
+			SHA256:    staged.SHA256,
+		})
+		return
+
+	case "file":
+		savedPath := strings.TrimSpace(found.SavedPath)
+		if savedPath == "" {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
+		safePath, pathErr := resolveContainedPath(s.SaveDir, savedPath)
+		if pathErr != nil {
+			if errors.Is(pathErr, os.ErrNotExist) {
+				writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+				return
+			}
+			writeJSON(w, http.StatusForbidden, errorBody{Error: "file path is outside the Flick save directory"})
+			return
+		}
+		info, err := os.Stat(safePath)
+		if err != nil || info.IsDir() {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
+
+		f, openErr := os.Open(safePath)
+		if openErr != nil {
+			writeJSON(w, http.StatusNotFound, errorBody{Error: "file no longer exists on disk"})
+			return
+		}
+		defer f.Close()
+
+		fileName := strings.TrimSpace(found.FileName)
+		if fileName == "" {
+			fileName = filepath.Base(safePath)
+		}
+		mimeType := mime.TypeByExtension(filepath.Ext(fileName))
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+
+		staged, stageErr := s.stageOutgoingFile(f, fileName, mimeType, false)
+		if stageErr != nil {
+			if errors.Is(stageErr, errFileTooLarge) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, errorBody{Error: "file exceeds maximum allowed size"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to stage outgoing file"})
+			return
+		}
+		writeJSON(w, http.StatusAccepted, stagedFileResponse{
+			ID:        staged.ID,
+			FileName:  staged.FileName,
+			MimeType:  staged.MimeType,
+			SizeBytes: staged.SizeBytes,
+			SHA256:    staged.SHA256,
+		})
+		return
+
+	default:
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "unsupported history item kind"})
+	}
+}
+
+func (s *AppState) handleAPIClearHistory(w http.ResponseWriter, _ *http.Request) {
+	if err := s.ClearHistory(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to clear transfer history"})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -2086,20 +2528,53 @@ func defaultRevealFile(path string) error {
 
 func withLocalCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(host, "[]")
+		switch strings.ToLower(host) {
+		case "127.0.0.1", "localhost", "::1":
+		default:
+			writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden host"})
+			return
+		}
+
+		if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+			writeJSON(w, http.StatusForbidden, errorBody{Error: "cross-site request blocked"})
+			return
+		}
+
 		origin := r.Header.Get("Origin")
-		if origin == "http://localhost:1420" || origin == "http://127.0.0.1:1420" {
+		if origin != "" {
+			if origin != "http://localhost:1420" && origin != "http://127.0.0.1:1420" {
+				writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden origin"})
+				return
+			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		} else {
 			w.Header().Set("Access-Control-Allow-Origin", "http://localhost:1420")
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Flick-Client")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodDelete:
+			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+			hasClientHeader := r.Header.Get("X-Flick-Client") == "1"
+			hasAllowedCT := strings.HasPrefix(ct, "application/json") || strings.HasPrefix(ct, "application/octet-stream")
+			if !hasClientHeader && !hasAllowedCT {
+				writeJSON(w, http.StatusForbidden, errorBody{Error: "missing required client header or content type"})
+				return
+			}
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }

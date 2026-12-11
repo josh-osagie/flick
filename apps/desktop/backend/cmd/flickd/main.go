@@ -16,6 +16,7 @@ import (
 	"flick/backend/internal/logging"
 	"flick/backend/internal/protocol"
 	"flick/backend/internal/transport"
+	"flick/backend/internal/tray"
 )
 
 func main() {
@@ -52,9 +53,13 @@ func main() {
 		os.Exit(1)
 	}
 	state.Logger = logger
+	state.GetAutoStart = tray.IsAutoStartEnabled
+	state.SetAutoStart = tray.SetAutoStartEnabled
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
 
 	lanAddr := fmt.Sprintf("0.0.0.0:%d", protocol.DefaultLANPort)
 	uiAddr := fmt.Sprintf("127.0.0.1:%d", protocol.DefaultUIPort)
@@ -119,6 +124,34 @@ func main() {
 			clipLog.Warn("clipboard watcher stopped", "err", err)
 		}
 	}()
+	if os.Getenv("FLICK_DISABLE_TRAY") != "1" {
+		uiURL := tray.DefaultUIURL()
+		go func() {
+			err := tray.Run(ctx, tray.Config{
+				Tooltip: tray.DefaultTooltip,
+				UIURL:   uiURL,
+				Logger:  logger,
+			}, tray.Callbacks{
+				OnOpen: func() {
+					if err := tray.OpenDashboard(uiURL); err != nil {
+						appLog.Warn("failed to open Flick dashboard", "url", uiURL, "err", err)
+					}
+				},
+				IsPaused: state.IsPaused,
+				OnTogglePause: func() {
+					state.SetPaused(!state.IsPaused())
+				},
+				IsAutoStart: tray.IsAutoStartEnabled,
+				OnToggleAutoStart: func() error {
+					return state.SetAutoStartEnabled(!tray.IsAutoStartEnabled())
+				},
+				OnQuit: cancel,
+			})
+			if err != nil {
+				appLog.Warn("system tray stopped", "err", err)
+			}
+		}()
+	}
 
 	select {
 	case <-ctx.Done():

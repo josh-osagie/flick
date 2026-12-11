@@ -280,6 +280,23 @@ func (s *PairingTokenStore) IssueToken(nowMs, ttlMs int64) IssuedPairingToken {
 	}
 }
 
+func (s *PairingTokenStore) ValidateToken(token string, nowMs int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.tokens[token]
+	if !ok {
+		return ErrInvalidToken
+	}
+	if rec.used {
+		return ErrTokenAlreadyUsed
+	}
+	if nowMs > rec.expiresAtMs {
+		return ErrTokenExpired
+	}
+	return nil
+}
+
 func (s *PairingTokenStore) ConsumeToken(token string, nowMs int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

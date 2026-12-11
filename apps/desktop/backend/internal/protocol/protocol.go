@@ -164,6 +164,7 @@ type ActiveTransfer struct {
 type DesktopSnapshot struct {
 	Connection     PeerConnectionState   `json:"connection"`
 	Paused         bool                  `json:"paused"`
+	AutoStart      bool                  `json:"autoStart"`
 	SaveDir        string                `json:"saveDir"`
 	LANIP          string                `json:"lanIp"`
 	LANPort        int                   `json:"lanPort"`

@@ -1476,6 +1476,7 @@ func TestOutgoingFileStreamingDownloadAndCompletion(t *testing.T) {
 
 	// 6. transfer_failed cleans up staging file and clears activeTransfer without adding history.
 	failReq, _ := http.NewRequest(http.MethodPost, uiSrv.URL+"/api/send-file?fileName=broken.bin", bytes.NewReader([]byte("partial")))
+	failReq.Header.Set("Content-Type", "application/octet-stream")
 	failResp, err := http.DefaultClient.Do(failReq)
 	if err != nil {
 		t.Fatalf("POST /api/send-file (fail case) failed: %v", err)
@@ -1518,6 +1519,7 @@ func TestOutgoingFileStreamingDownloadAndCompletion(t *testing.T) {
 	// 7. Oversized POST /api/send-file returns 413 Request Entity Too Large.
 	state.MaxUploadBytes = 64
 	tooBigReq, _ := http.NewRequest(http.MethodPost, uiSrv.URL+"/api/send-file?fileName=huge.bin", bytes.NewReader(bytes.Repeat([]byte("A"), 128)))
+	tooBigReq.Header.Set("Content-Type", "application/octet-stream")
 	tooBigResp, err := http.DefaultClient.Do(tooBigReq)
 	if err != nil {
 		t.Fatalf("POST /api/send-file (oversized) failed: %v", err)
@@ -1661,5 +1663,406 @@ func TestUnpairRevokesTrustAndClosesControlSocket(t *testing.T) {
 	if redialResp != nil {
 		redialResp.Body.Close()
 		t.Fatalf("expected TLS handshake error (nil HTTP response), got HTTP %d", redialResp.StatusCode)
+	}
+}
+
+func TestPersistentHistoryRebeamAndClear(t *testing.T) {
+	configDir := t.TempDir()
+	saveDir := t.TempDir()
+
+	state, err := NewAppState("127.0.0.1", 0, configDir, saveDir)
+	if err != nil {
+		t.Fatalf("NewAppState failed: %v", err)
+	}
+
+	// 1. Add 25 items and verify max 20 cap + persistence across NewAppState restart.
+	for i := 1; i <= 25; i++ {
+		state.SendText("snippet-" + string(rune('A'+(i%26))) + "-" + time.Now().Format("150405"))
+	}
+	if got := len(state.Snapshot().History); got != protocol.MaxHistoryItems {
+		t.Fatalf("expected %d history items in memory, got %d", protocol.MaxHistoryItems, got)
+	}
+	topBeforeRestart := state.Snapshot().History[0]
+
+	// Also add a file history item pointing to a real file on disk.
+	filePath := filepath.Join(saveDir, "report.txt")
+	if err := os.WriteFile(filePath, []byte("quarterly-report-body"), 0o644); err != nil {
+		t.Fatalf("failed to write test file: %v", err)
+	}
+	fileItem := protocol.TransferHistoryItem{
+		ID:                "file-item-1",
+		Direction:         "incoming",
+		Kind:              "file",
+		PeerName:          "Pixel 9 Pro",
+		FileName:          "report.txt",
+		SizeBytes:         21,
+		SavedPath:         filePath,
+		ElapsedMs:         5,
+		CopiedToClipboard: true,
+		TimestampMs:       protocol.NowMs(),
+	}
+	state.prependHistory(fileItem)
+
+	// Reload AppState from the same configDir to verify persistence.
+	reloaded, err := NewAppState("127.0.0.1", 0, configDir, saveDir)
+	if err != nil {
+		t.Fatalf("reloaded NewAppState failed: %v", err)
+	}
+	reloadedHist := reloaded.Snapshot().History
+	if len(reloadedHist) != protocol.MaxHistoryItems {
+		t.Fatalf("expected %d persisted history items after restart, got %d", protocol.MaxHistoryItems, len(reloadedHist))
+	}
+	if reloadedHist[0].ID != fileItem.ID || reloadedHist[0].SavedPath != filePath {
+		t.Fatalf("expected top persisted item to be %q, got %+v", fileItem.ID, reloadedHist[0])
+	}
+	if reloadedHist[1].ID != topBeforeRestart.ID || reloadedHist[1].PreviewText != topBeforeRestart.PreviewText {
+		t.Fatalf("expected second persisted item to match %q, got %+v", topBeforeRestart.ID, reloadedHist[1])
+	}
+
+	uiSrv := httptest.NewServer(reloaded.UIHandler())
+	defer uiSrv.Close()
+
+	// Subscribe to outbound Control Lane frames to verify re-beam broadcasts.
+	outbound := reloaded.subscribeOutbound()
+	defer reloaded.unsubscribeOutbound(outbound)
+
+	// 2. POST /api/rebeam for text -> 200 OK and broadcasts clip_text.
+	rebeamTextBody, _ := json.Marshal(map[string]string{"id": topBeforeRestart.ID})
+	resp, err := http.Post(uiSrv.URL+"/api/rebeam", "application/json", bytes.NewReader(rebeamTextBody))
+	if err != nil {
+		t.Fatalf("POST /api/rebeam (text) failed: %v", err)
+	}
+	var rebeamedText protocol.TransferHistoryItem
+	if err := json.NewDecoder(resp.Body).Decode(&rebeamedText); err != nil {
+		resp.Body.Close()
+		t.Fatalf("failed to decode re-beamed text response: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for text re-beam, got %d", resp.StatusCode)
+	}
+	if rebeamedText.PreviewText != topBeforeRestart.PreviewText {
+		t.Fatalf("expected re-beamed previewText %q, got %q", topBeforeRestart.PreviewText, rebeamedText.PreviewText)
+	}
+	select {
+	case raw := <-outbound:
+		var frame protocol.ControlFrame
+		if err := json.Unmarshal([]byte(raw), &frame); err != nil || frame.Type != "clip_text" || frame.Text != topBeforeRestart.PreviewText {
+			t.Fatalf("unexpected outbound frame for text re-beam: %s", raw)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for clip_text frame on re-beam")
+	}
+
+	// 3. POST /api/rebeam for existing file -> 202 Accepted and broadcasts file_offer.
+	rebeamFileBody, _ := json.Marshal(map[string]string{"id": fileItem.ID})
+	resp, err = http.Post(uiSrv.URL+"/api/rebeam", "application/json", bytes.NewReader(rebeamFileBody))
+	if err != nil {
+		t.Fatalf("POST /api/rebeam (file) failed: %v", err)
+	}
+	var staged stagedFileResponse
+	if err := json.NewDecoder(resp.Body).Decode(&staged); err != nil {
+		resp.Body.Close()
+		t.Fatalf("failed to decode re-beamed file response: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for file re-beam, got %d", resp.StatusCode)
+	}
+	if staged.FileName != "report.txt" || staged.SizeBytes != 21 {
+		t.Fatalf("unexpected staged file response: %+v", staged)
+	}
+	select {
+	case raw := <-outbound:
+		var frame protocol.ControlFrame
+		if err := json.Unmarshal([]byte(raw), &frame); err != nil || frame.Type != "file_offer" || frame.FileName != "report.txt" {
+			t.Fatalf("unexpected outbound frame for file re-beam: %s", raw)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for file_offer frame on re-beam")
+	}
+
+	// 4. Delete the file from disk -> POST /api/rebeam must return 404 with clear message.
+	if err := os.Remove(filePath); err != nil {
+		t.Fatalf("failed to remove test file: %v", err)
+	}
+	resp, err = http.Post(uiSrv.URL+"/api/rebeam", "application/json", bytes.NewReader(rebeamFileBody))
+	if err != nil {
+		t.Fatalf("POST /api/rebeam (missing file) failed: %v", err)
+	}
+	var errResp errorBody
+	_ = json.NewDecoder(resp.Body).Decode(&errResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for deleted file re-beam, got %d", resp.StatusCode)
+	}
+	if errResp.Error != "file no longer exists on disk" {
+		t.Fatalf("expected 'file no longer exists on disk', got %q", errResp.Error)
+	}
+
+	// 5. DELETE /api/history -> 204 No Content and persists empty history across restart.
+	delReq, err := http.NewRequest(http.MethodDelete, uiSrv.URL+"/api/history", nil)
+	if err != nil {
+		t.Fatalf("NewRequest DELETE failed: %v", err)
+	}
+	delReq.Header.Set("X-Flick-Client", "1")
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE /api/history failed: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 from DELETE /api/history, got %d", delResp.StatusCode)
+	}
+	if got := len(reloaded.Snapshot().History); got != 0 {
+		t.Fatalf("expected empty history after DELETE, got %d", got)
+	}
+
+	reloadedAfterClear, err := NewAppState("127.0.0.1", 0, configDir, saveDir)
+	if err != nil {
+		t.Fatalf("NewAppState after clear failed: %v", err)
+	}
+	if got := len(reloadedAfterClear.Snapshot().History); got != 0 {
+		t.Fatalf("expected 0 persisted history items after clear + restart, got %d", got)
+	}
+}
+
+func TestAutoStartAndOpenFileAPI(t *testing.T) {
+	configDir := t.TempDir()
+	saveDir := t.TempDir()
+
+	state, err := NewAppState("127.0.0.1", 0, configDir, saveDir)
+	if err != nil {
+		t.Fatalf("NewAppState failed: %v", err)
+	}
+
+	autoStartEnabled := false
+	state.GetAutoStart = func() bool { return autoStartEnabled }
+	state.SetAutoStart = func(enabled bool) error {
+		autoStartEnabled = enabled
+		return nil
+	}
+
+	var openedPath string
+	state.OpenFile = func(path string) error {
+		openedPath = path
+		return nil
+	}
+
+	uiSrv := httptest.NewServer(state.UIHandler())
+	defer uiSrv.Close()
+
+	// 1. Default snapshot has autoStart=false.
+	if state.Snapshot().AutoStart {
+		t.Fatalf("expected initial AutoStart=false")
+	}
+
+	// 2. POST /api/autostart {enabled:true} updates state, notifies UI, and returns 204.
+	sub := state.subscribeUI()
+	defer state.unsubscribeUI(sub)
+
+	resp, err := http.Post(uiSrv.URL+"/api/autostart", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil {
+		t.Fatalf("POST /api/autostart enable failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 from /api/autostart, got %d", resp.StatusCode)
+	}
+	if !state.Snapshot().AutoStart {
+		t.Fatalf("expected Snapshot().AutoStart=true after enable")
+	}
+	select {
+	case raw := <-sub:
+		var snap protocol.DesktopSnapshot
+		if err := json.Unmarshal(raw, &snap); err != nil || !snap.AutoStart {
+			t.Fatalf("expected SSE snapshot with autoStart=true, got %s (err=%v)", string(raw), err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for SSE notification after /api/autostart")
+	}
+
+	// Disable again and verify snapshot reflects false.
+	resp, err = http.Post(uiSrv.URL+"/api/autostart", "application/json", strings.NewReader(`{"enabled":false}`))
+	if err != nil {
+		t.Fatalf("POST /api/autostart disable failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 from /api/autostart disable, got %d", resp.StatusCode)
+	}
+	if state.Snapshot().AutoStart {
+		t.Fatalf("expected Snapshot().AutoStart=false after disable")
+	}
+
+	// 3. POST /api/open-file opens an existing file and returns 204.
+	filePath := filepath.Join(saveDir, "design-spec.pdf")
+	if err := os.WriteFile(filePath, []byte("%PDF-1.4 mock"), 0o644); err != nil {
+		t.Fatalf("failed to write test file: %v", err)
+	}
+	state.prependHistory(protocol.TransferHistoryItem{
+		ID:                "open-file-1",
+		Direction:         "incoming",
+		Kind:              "file",
+		PeerName:          "Pixel 9 Pro",
+		FileName:          "design-spec.pdf",
+		SizeBytes:         13,
+		SavedPath:         filePath,
+		ElapsedMs:         4,
+		CopiedToClipboard: true,
+		TimestampMs:       protocol.NowMs(),
+	})
+
+	resp, err = http.Post(uiSrv.URL+"/api/open-file", "application/json", strings.NewReader(`{"id":"open-file-1"}`))
+	if err != nil {
+		t.Fatalf("POST /api/open-file failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 from /api/open-file, got %d", resp.StatusCode)
+	}
+	if openedPath != filePath {
+		t.Fatalf("expected OpenFile to be called with %q, got %q", filePath, openedPath)
+	}
+
+	// 4. Delete the file from disk -> POST /api/open-file returns 404.
+	if err := os.Remove(filePath); err != nil {
+		t.Fatalf("failed to remove test file: %v", err)
+	}
+	resp, err = http.Post(uiSrv.URL+"/api/open-file", "application/json", strings.NewReader(`{"id":"open-file-1"}`))
+	if err != nil {
+		t.Fatalf("POST /api/open-file (missing file) failed: %v", err)
+	}
+	var errResp errorBody
+	_ = json.NewDecoder(resp.Body).Decode(&errResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing file on /api/open-file, got %d", resp.StatusCode)
+	}
+	if errResp.Error != "file no longer exists on disk" {
+		t.Fatalf("expected 'file no longer exists on disk', got %q", errResp.Error)
+	}
+}
+
+func TestLocalUISecurityHardening(t *testing.T) {
+	configDir := t.TempDir()
+	saveDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	state, err := NewAppState("127.0.0.1", 0, configDir, saveDir)
+	if err != nil {
+		t.Fatalf("NewAppState failed: %v", err)
+	}
+	state.OpenFile = func(string) error { return nil }
+	state.RevealFile = func(string) error { return nil }
+
+	uiSrv := httptest.NewServer(state.UIHandler())
+	defer uiSrv.Close()
+
+	// 1. Host header DNS rebinding protection: Host: evil.com -> 403.
+	hostReq, _ := http.NewRequest(http.MethodGet, uiSrv.URL+"/api/snapshot", nil)
+	hostReq.Host = "evil.com:41732"
+	hostResp, err := http.DefaultClient.Do(hostReq)
+	if err != nil {
+		t.Fatalf("GET /api/snapshot (evil host) failed: %v", err)
+	}
+	hostResp.Body.Close()
+	if hostResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Host: evil.com, got %d", hostResp.StatusCode)
+	}
+
+	// 2. Origin header check: Origin: https://evil.com -> 403.
+	originReq, _ := http.NewRequest(http.MethodGet, uiSrv.URL+"/api/snapshot", nil)
+	originReq.Header.Set("Origin", "https://evil.com")
+	originResp, err := http.DefaultClient.Do(originReq)
+	if err != nil {
+		t.Fatalf("GET /api/snapshot (evil origin) failed: %v", err)
+	}
+	originResp.Body.Close()
+	if originResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Origin: https://evil.com, got %d", originResp.StatusCode)
+	}
+
+	// 3. Sec-Fetch-Site: cross-site -> 403.
+	sfsReq, _ := http.NewRequest(http.MethodGet, uiSrv.URL+"/api/snapshot", nil)
+	sfsReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	sfsResp, err := http.DefaultClient.Do(sfsReq)
+	if err != nil {
+		t.Fatalf("GET /api/snapshot (cross-site) failed: %v", err)
+	}
+	sfsResp.Body.Close()
+	if sfsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got %d", sfsResp.StatusCode)
+	}
+
+	// 4. CSRF simple-POST with Content-Type: text/plain and no X-Flick-Client -> 403.
+	csrfReq, _ := http.NewRequest(http.MethodPost, uiSrv.URL+"/api/unpair", strings.NewReader("ignored"))
+	csrfReq.Header.Set("Content-Type", "text/plain")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatalf("POST /api/unpair (text/plain) failed: %v", err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for text/plain POST /api/unpair without X-Flick-Client, got %d", csrfResp.StatusCode)
+	}
+
+	// 5. SavedPath outside SaveDir -> 403 on /api/open-file, /api/reveal, /api/rebeam, /api/copy.
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o644); err != nil {
+		t.Fatalf("failed to write outside file: %v", err)
+	}
+	state.prependHistory(protocol.TransferHistoryItem{
+		ID:          "outside-1",
+		Direction:   "incoming",
+		Kind:        "file",
+		PeerName:    "Pixel 9 Pro",
+		FileName:    "secret.txt",
+		SizeBytes:   10,
+		SavedPath:   outsideFile,
+		TimestampMs: protocol.NowMs(),
+	})
+
+	for _, ep := range []string{"/api/open-file", "/api/reveal", "/api/rebeam", "/api/copy"} {
+		resp, err := http.Post(uiSrv.URL+ep, "application/json", strings.NewReader(`{"id":"outside-1"}`))
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", ep, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for SavedPath outside SaveDir on %s, got %d", ep, resp.StatusCode)
+		}
+	}
+
+	// 6. Executable extension (.bat) inside SaveDir -> 403 on /api/open-file.
+	batFile := filepath.Join(saveDir, "payload.bat")
+	if err := os.WriteFile(batFile, []byte("@echo off\r\n"), 0o644); err != nil {
+		t.Fatalf("failed to write bat file: %v", err)
+	}
+	state.prependHistory(protocol.TransferHistoryItem{
+		ID:          "exec-bat-1",
+		Direction:   "incoming",
+		Kind:        "file",
+		PeerName:    "Pixel 9 Pro",
+		FileName:    "payload.bat",
+		SizeBytes:   11,
+		SavedPath:   batFile,
+		TimestampMs: protocol.NowMs(),
+	})
+	execResp, err := http.Post(uiSrv.URL+"/api/open-file", "application/json", strings.NewReader(`{"id":"exec-bat-1"}`))
+	if err != nil {
+		t.Fatalf("POST /api/open-file (.bat) failed: %v", err)
+	}
+	execResp.Body.Close()
+	if execResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for .bat file on /api/open-file, got %d", execResp.StatusCode)
+	}
+
+	// 7. Windows reserved device names sanitized in SanitizeFileName.
+	if got := SanitizeFileName("CON.txt"); got != "_CON.txt" {
+		t.Fatalf("SanitizeFileName(%q) = %q, want %q", "CON.txt", got, "_CON.txt")
+	}
+	if got := SanitizeFileName("NUL"); got != "_NUL" {
+		t.Fatalf("SanitizeFileName(%q) = %q, want %q", "NUL", got, "_NUL")
 	}
 }

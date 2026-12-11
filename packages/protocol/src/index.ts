@@ -177,6 +177,17 @@ export interface PeerConnectionState {
   lanAddress?: string;
 }
 
+export interface DesktopSnapshot {
+  connection: PeerConnectionState;
+  paused: boolean;
+  autoStart: boolean;
+  saveDir: string;
+  lanIp: string;
+  lanPort: number;
+  history: TransferHistoryItem[];
+  activeTransfer?: ActiveTransfer | null;
+}
+
 /**
  * Pluggable transport seam:
  * v1 implements LanDirectTransport (mTLS WebSocket + Streaming HTTP).

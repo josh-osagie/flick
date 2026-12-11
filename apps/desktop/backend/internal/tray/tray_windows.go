@@ -265,6 +265,12 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmClose:
+		trayMu.RLock()
+		inst := trayInstances[hwnd]
+		trayMu.RUnlock()
+		if inst != nil && inst.callbacks.OnQuit != nil {
+			go inst.callbacks.OnQuit()
+		}
 		_, _, _ = procDestroyWindow.Call(hwnd)
 		return 0
 

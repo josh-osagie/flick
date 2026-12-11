@@ -198,10 +198,10 @@ func main() {
 	case <-ctx.Done():
 		appLog.Info("shutting down cleanly")
 	case err := <-errCh:
+		cancel()
 		if err != nil {
 			appLog.Error("server exited with error", "err", err)
 			exitCode = 1
-			cancel()
 		}
 	}
 

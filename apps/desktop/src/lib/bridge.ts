@@ -10,7 +10,16 @@ import {
 
 export type { ActiveTransfer, DesktopSnapshot };
 
-const FLICKD_API_BASE = "http://127.0.0.1:41732/api";
+const DEV_FLICKD_API_BASE = "http://127.0.0.1:41732/api";
+
+function resolveFlickdApiBase(): string {
+  if (typeof window !== "undefined" && !import.meta.env.DEV) {
+    return "/api";
+  }
+  return DEV_FLICKD_API_BASE;
+}
+
+const FLICKD_API_BASE = resolveFlickdApiBase();
 
 async function fetchBackend<T>(path: string, init?: RequestInit): Promise<T | null> {
   const controller = new AbortController();

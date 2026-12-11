@@ -9,6 +9,7 @@
     "dev:backend": "pnpm --filter @flick/desktop dev:backend",
     "dev:mobile": "pnpm --filter @flick/mobile start",
     "build": "pnpm -r build",
+    "build:windows": "node ./scripts/build-windows.mjs",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {

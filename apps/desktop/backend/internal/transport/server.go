@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"mime"
 	"net"
@@ -30,6 +31,7 @@ import (
 	"flick/backend/internal/crypto"
 	"flick/backend/internal/logging"
 	"flick/backend/internal/protocol"
+	"flick/backend/internal/webui"
 )
 
 type errorBody struct {
@@ -148,6 +150,7 @@ type AppState struct {
 	OpenFile          func(path string) error
 	GetAutoStart      func() bool
 	SetAutoStart      func(enabled bool) error
+	WebUI             fs.FS
 	Logger            *slog.Logger
 
 	mu               sync.RWMutex
@@ -217,6 +220,7 @@ func NewAppState(lanIP string, lanPort int, configDir, saveDir string) (*AppStat
 		Clipboard:         clipboard.New(),
 		RevealFile:        defaultRevealFile,
 		OpenFile:          defaultOpenFile,
+		WebUI:             webui.DistFS(),
 		Logger:            slog.Default(),
 		historyPath:       filepath.Join(configDir, transferHistoryFile),
 		pairedPeer:        trustStore.PrimaryPeer(),
@@ -721,6 +725,9 @@ func (s *AppState) UIHandler() http.Handler {
 	mux.HandleFunc("POST /api/rebeam", s.handleAPIRebeam)
 	mux.HandleFunc("DELETE /api/history", s.handleAPIClearHistory)
 	mux.HandleFunc("POST /api/history/clear", s.handleAPIClearHistory)
+	if s.WebUI != nil {
+		mux.Handle("/", webui.NewSPAHandler(s.WebUI))
+	}
 	return withLocalCORS(mux)
 }
 

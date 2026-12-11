@@ -8,6 +8,7 @@ build/
 .expo/
 web-build/
 apps/desktop/backend/bin/
+apps/desktop/backend/internal/webui/dist/
 apps/mobile/dist-apk/
 apps/mobile/android/
 apps/mobile/ios/

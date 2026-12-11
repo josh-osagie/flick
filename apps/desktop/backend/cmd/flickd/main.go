@@ -17,6 +17,7 @@ import (
 	"flick/backend/internal/protocol"
 	"flick/backend/internal/transport"
 	"flick/backend/internal/tray"
+	"flick/backend/internal/webui"
 )
 
 func main() {
@@ -126,6 +127,9 @@ func main() {
 	}()
 	if os.Getenv("FLICK_DISABLE_TRAY") != "1" {
 		uiURL := tray.DefaultUIURL()
+		if strings.TrimSpace(os.Getenv("FLICK_UI_URL")) == "" && webui.HasEmbeddedUI() {
+			uiURL = fmt.Sprintf("http://%s/dashboard", uiAddr)
+		}
 		go func() {
 			err := tray.Run(ctx, tray.Config{
 				Tooltip: tray.DefaultTooltip,

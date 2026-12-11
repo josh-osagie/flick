@@ -58,6 +58,18 @@ class FlickLanBridge(private val context: Context) {
         controlClient.setPaused(paused)
     }
 
+    fun isPaused(): Boolean = controlClient.isPaused()
+
+    fun isEchoSuppressed(text: String): Boolean = controlClient.isEchoSuppressed(text)
+
+    fun addStatusListener(listener: () -> Unit) {
+        controlClient.addStatusListener(listener)
+    }
+
+    fun removeStatusListener(listener: () -> Unit) {
+        controlClient.removeStatusListener(listener)
+    }
+
     fun getSessionStatus(): SessionStatus = controlClient.getSessionStatus()
 
     fun sendClipboardText(text: String): Boolean {
@@ -68,6 +80,18 @@ class FlickLanBridge(private val context: Context) {
     }
 
     fun sendTextImmediate(text: String): String = controlClient.sendClipboardTextImmediate(text)
+
+    /**
+     * Guarded immediate clipboard send for background Auto-Sync, Quick Settings Tile,
+     * and Notification action. Respects pause state and EchoGuard so received text from
+     * Windows never bounces back. Returns the paired PC name if sent, or `null` if suppressed.
+     */
+    fun sendClipboardImmediateGuarded(text: String): String? {
+        if (text.isEmpty() || controlClient.isPaused() || controlClient.isEchoSuppressed(text)) {
+            return null
+        }
+        return controlClient.sendClipboardTextImmediate(text)
+    }
 
     fun sendImageImmediate(bytes: ByteArray, mimeType: String, fileName: String): String =
         controlClient.sendClipboardImageImmediate(bytes, mimeType, fileName)

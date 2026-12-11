@@ -9,7 +9,12 @@ export interface PairWithQrResult {
   certFingerprint: string;
 }
 
-export type SessionConnectionStatus = "connected" | "searching" | "paused" | "unpaired";
+export type SessionConnectionStatus =
+  | "connected"
+  | "searching"
+  | "paused"
+  | "disconnected"
+  | "unpaired";
 
 export interface SessionStatus {
   status: SessionConnectionStatus;
@@ -25,6 +30,11 @@ interface FlickNativeModuleSpec {
   writeClipboardText(text: string): Promise<void>;
   connectToPairedPeer(): Promise<void>;
   disconnectPeer(): Promise<void>;
+  startBackgroundService(): Promise<void>;
+  stopBackgroundService(): Promise<void>;
+  unpairPeer(): Promise<void>;
+  isAutoSyncEnabled(): Promise<boolean>;
+  openAccessibilitySettings(): Promise<void>;
   sendClipboardText(text: string): Promise<boolean>;
   setPaused(paused: boolean): Promise<void>;
   getSessionStatus(): Promise<SessionStatus>;
@@ -73,6 +83,35 @@ export async function connectToPairedPeer(): Promise<void> {
 
 export async function disconnectPeer(): Promise<void> {
   return getNativeModuleOrThrow().disconnectPeer();
+}
+
+export async function startBackgroundService(): Promise<void> {
+  if (!nativeModule) {
+    return;
+  }
+  return nativeModule.startBackgroundService();
+}
+
+export async function stopBackgroundService(): Promise<void> {
+  if (!nativeModule) {
+    return;
+  }
+  return nativeModule.stopBackgroundService();
+}
+
+export async function unpairPeer(): Promise<void> {
+  return getNativeModuleOrThrow().unpairPeer();
+}
+
+export async function isAutoSyncEnabled(): Promise<boolean> {
+  if (!nativeModule) {
+    return false;
+  }
+  return nativeModule.isAutoSyncEnabled();
+}
+
+export async function openAccessibilitySettings(): Promise<void> {
+  return getNativeModuleOrThrow().openAccessibilitySettings();
 }
 
 export async function sendClipboardText(text: string): Promise<boolean> {

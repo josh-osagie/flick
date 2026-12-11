@@ -27,6 +27,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -89,6 +90,7 @@ class FlickControlClient(
     private val echoGuard = EchoGuard(ECHO_TTL_MS)
     private val pingSeq = AtomicLong(1L)
     private val networkCallbackRegistered = AtomicBoolean(false)
+    private val statusListeners = CopyOnWriteArraySet<() -> Unit>()
 
     @Volatile
     private var shouldRun = false
@@ -175,6 +177,7 @@ class FlickControlClient(
 
             shouldRun = true
             backoffIndex = 0
+            notifyStatusChanged()
             registerWifiCallback()
             cancelReconnectLocked()
             attemptConnectLocked(tryDirectFirst = true)
@@ -192,19 +195,44 @@ class FlickControlClient(
             connected = false
             latencyMs = null
             lastError = null
+            notifyStatusChanged()
         }
     }
 
     fun setPaused(isPaused: Boolean) {
         paused = isPaused
+        notifyStatusChanged()
     }
 
     fun isPaused(): Boolean = paused
+
+    fun isEchoSuppressed(text: String): Boolean {
+        if (text.isEmpty()) return false
+        return echoGuard.shouldSuppressOutgoing(sha256Hex(text))
+    }
+
+    fun addStatusListener(listener: () -> Unit) {
+        statusListeners.add(listener)
+    }
+
+    fun removeStatusListener(listener: () -> Unit) {
+        statusListeners.remove(listener)
+    }
+
+    private fun notifyStatusChanged() {
+        for (listener in statusListeners) {
+            try {
+                listener()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun getSessionStatus(): SessionStatus {
         val peer = pairingClient.getPinnedPeer()
         val status = when {
             peer == null -> "unpaired"
+            !shouldRun && !connected -> "disconnected"
             paused -> "paused"
             connected -> "connected"
             else -> "searching"
@@ -583,6 +611,7 @@ class FlickControlClient(
                     pairingClient.updatePinnedPeerEndpoint(endpoint.host, endpoint.port)
                     sendHello(webSocket)
                     startPingLoopLocked(webSocket, currentGen)
+                    notifyStatusChanged()
                 }
             }
 
@@ -630,6 +659,7 @@ class FlickControlClient(
             latencyMs = null
             activeSocket = null
             cancelPingLocked()
+            notifyStatusChanged()
             if (shouldRun) {
                 scheduleNextBackoffLocked()
             }

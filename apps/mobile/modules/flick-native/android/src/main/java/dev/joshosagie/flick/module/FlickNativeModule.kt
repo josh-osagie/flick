@@ -1,7 +1,12 @@
 package dev.joshosagie.flick.module
 
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import dev.joshosagie.flick.native.FlickBridgeHolder
+import dev.joshosagie.flick.native.FlickClipboardAccessibilityService
 import dev.joshosagie.flick.native.FlickLanBridge
+import dev.joshosagie.flick.native.FlickSyncService
 import dev.joshosagie.flick.native.PairingException
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Queues
@@ -12,11 +17,15 @@ class FlickNativeModule : Module() {
     @Volatile
     private var bridgeInstance: FlickLanBridge? = null
 
-    private fun requireBridge(): FlickLanBridge {
-        bridgeInstance?.let { return it }
+    private fun requireAppContext(): Context {
         val context = appContext.reactContext
             ?: throw CodedException("ERR_CONTEXT_UNAVAILABLE", "Android application context is not ready", null)
-        return FlickBridgeHolder.get(context.applicationContext).also { bridgeInstance = it }
+        return context.applicationContext
+    }
+
+    private fun requireBridge(): FlickLanBridge {
+        bridgeInstance?.let { return it }
+        return FlickBridgeHolder.get(requireAppContext()).also { bridgeInstance = it }
     }
 
     override fun definition() = ModuleDefinition {
@@ -61,7 +70,36 @@ class FlickNativeModule : Module() {
         }
 
         AsyncFunction("disconnectPeer") {
+            FlickSyncService.stop(requireAppContext())
             requireBridge().disconnectPeer()
+        }
+
+        AsyncFunction("startBackgroundService") {
+            val ctx = requireAppContext()
+            if (requireBridge().getPinnedDesktopPeer() != null) {
+                FlickSyncService.start(ctx)
+            }
+        }
+
+        AsyncFunction("stopBackgroundService") {
+            FlickSyncService.stop(requireAppContext())
+        }
+
+        AsyncFunction("unpairPeer") {
+            FlickSyncService.stop(requireAppContext())
+            requireBridge().unpairDesktopPeer()
+        }
+
+        AsyncFunction("isAutoSyncEnabled") {
+            FlickClipboardAccessibilityService.isServiceEnabled(requireAppContext())
+        }
+
+        AsyncFunction("openAccessibilitySettings") {
+            val ctx = requireAppContext()
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
         }
 
         AsyncFunction("sendClipboardText") { text: String ->
@@ -90,7 +128,9 @@ class FlickNativeModule : Module() {
         }
 
         OnDestroy {
-            bridgeInstance?.disconnectPeer()
+            if (!FlickSyncService.isRunning) {
+                bridgeInstance?.disconnectPeer()
+            }
         }
     }
 }

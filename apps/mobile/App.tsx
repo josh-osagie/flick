@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
   Modal,
   Platform,
   Pressable,
@@ -22,12 +23,18 @@ import { useFonts } from "expo-font";
 import { QrPairingPayloadSchema, type PairedPeer } from "@flick/protocol";
 import {
   connectToPairedPeer,
+  disconnectPeer,
   getPairedPeer,
   getSessionStatus,
+  isAutoSyncEnabled,
   isFlickNativeAvailable,
+  openAccessibilitySettings,
   pairWithQrJson,
   sendClipboardText,
   setPaused,
+  startBackgroundService,
+  stopBackgroundService,
+  unpairPeer,
   type SessionStatus,
 } from "./modules/flick-native";
 
@@ -109,6 +116,7 @@ export default function App() {
     status: "unpaired",
   });
   const [autoSync, setAutoSync] = useState(true);
+  const [bgAutoSyncEnabled, setBgAutoSyncEnabled] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState>(null);
 
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -132,8 +140,26 @@ export default function App() {
     try {
       const next = await getSessionStatus();
       setSessionStatus(next);
+      if (next.status === "paused") {
+        setAutoSync(false);
+      } else if (next.status === "connected" || next.status === "searching") {
+        setAutoSync(true);
+      }
     } catch {
       // Ignore transient status poll errors.
+    }
+  }, []);
+
+  const refreshAutoSyncPermission = useCallback(async () => {
+    if (!isFlickNativeAvailable()) {
+      setBgAutoSyncEnabled(false);
+      return;
+    }
+    try {
+      const enabled = await isAutoSyncEnabled();
+      setBgAutoSyncEnabled(enabled);
+    } catch {
+      // Ignore transient lookup errors.
     }
   }, []);
 
@@ -143,6 +169,11 @@ export default function App() {
       const peer = await getPairedPeer();
       setPairedPeer(peer);
       if (peer && isFlickNativeAvailable()) {
+        try {
+          await startBackgroundService();
+        } catch {
+          // Fall back to direct connect if OS blocks foreground service start.
+        }
         await connectToPairedPeer();
         await refreshSessionStatus();
       } else {
@@ -160,7 +191,18 @@ export default function App() {
 
   useEffect(() => {
     void loadPairedPeer();
-  }, [loadPairedPeer]);
+    void refreshAutoSyncPermission();
+  }, [loadPairedPeer, refreshAutoSyncPermission]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        void refreshAutoSyncPermission();
+        void refreshSessionStatus();
+      }
+    });
+    return () => subscription.remove();
+  }, [refreshAutoSyncPermission, refreshSessionStatus]);
 
   useEffect(() => {
     if (!pairedPeer || !isFlickNativeAvailable()) {
@@ -286,6 +328,11 @@ export default function App() {
       });
       if (isFlickNativeAvailable()) {
         try {
+          await startBackgroundService();
+        } catch {
+          // Fall back to direct connect if OS blocks foreground service start.
+        }
+        try {
           await connectToPairedPeer();
           await refreshSessionStatus();
         } catch {
@@ -378,15 +425,93 @@ export default function App() {
     }
   };
 
+  const handleOpenAccessibilitySettings = async () => {
+    if (!isFlickNativeAvailable()) {
+      return;
+    }
+    try {
+      await openAccessibilitySettings();
+    } catch {
+      setFeedback({
+        tone: "error",
+        text: "Couldn't open Android Accessibility Settings.",
+      });
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (!pairedPeer || !isFlickNativeAvailable()) {
+      return;
+    }
+    try {
+      await stopBackgroundService();
+      await disconnectPeer();
+      await refreshSessionStatus();
+      setFeedback({
+        tone: "info",
+        text: `Disconnected from ${pairedPeer.deviceName}.`,
+      });
+    } catch {
+      setFeedback({
+        tone: "error",
+        text: `Couldn't disconnect from ${pairedPeer.deviceName}.`,
+      });
+    }
+  };
+
+  const handleReconnect = async () => {
+    if (!pairedPeer || !isFlickNativeAvailable()) {
+      return;
+    }
+    try {
+      await startBackgroundService();
+      await connectToPairedPeer();
+      await refreshSessionStatus();
+      setFeedback({
+        tone: "info",
+        text: `Reconnecting to ${pairedPeer.deviceName}…`,
+      });
+    } catch {
+      setFeedback({
+        tone: "error",
+        text: `Couldn't reconnect to ${pairedPeer.deviceName}.`,
+      });
+    }
+  };
+
+  const handleUnpair = async () => {
+    if (!pairedPeer || !isFlickNativeAvailable()) {
+      return;
+    }
+    const previousName = pairedPeer.deviceName;
+    try {
+      await unpairPeer();
+      setPairedPeer(null);
+      setSessionStatus({ status: "unpaired" });
+      setAutoSync(true);
+      setFeedback({
+        tone: "info",
+        text: `Unpaired from ${previousName}.`,
+      });
+    } catch {
+      setFeedback({
+        tone: "error",
+        text: `Couldn't unpair ${previousName}.`,
+      });
+    }
+  };
+
   const effectiveStatus = loadingPeer
     ? "checking"
     : !pairedPeer
       ? "unpaired"
-      : !autoSync || sessionStatus.status === "paused"
-        ? "paused"
-        : sessionStatus.status === "connected"
-          ? "connected"
-          : "searching";
+      : sessionStatus.status === "disconnected"
+        ? "disconnected"
+        : !autoSync || sessionStatus.status === "paused"
+          ? "paused"
+          : sessionStatus.status === "connected"
+            ? "connected"
+            : "searching";
 
   const roundedLatency =
     sessionStatus.latencyMs !== undefined
@@ -400,11 +525,13 @@ export default function App() {
         ? roundedLatency !== undefined
           ? `Live · ${roundedLatency}ms`
           : "Live"
-        : effectiveStatus === "paused"
-          ? "Paused"
-          : effectiveStatus === "searching"
-            ? "Connecting…"
-            : "Not paired";
+        : effectiveStatus === "disconnected"
+          ? "Disconnected"
+          : effectiveStatus === "paused"
+            ? "Paused"
+            : effectiveStatus === "searching"
+              ? "Connecting…"
+              : "Not paired";
 
   const heroHeadline =
     effectiveStatus === "checking"
@@ -413,11 +540,13 @@ export default function App() {
         ? roundedLatency !== undefined
           ? `it’s ${clock} · ${pairedPeer.deviceName} is ${roundedLatency}ms away`
           : `it’s ${clock} · ${pairedPeer.deviceName} is live`
-        : effectiveStatus === "paused" && pairedPeer
-          ? `it’s ${clock} · ${pairedPeer.deviceName} is paused`
-          : effectiveStatus === "searching" && pairedPeer
-            ? `it’s ${clock} · looking for ${pairedPeer.deviceName}…`
-            : `it’s ${clock} · ready to pair`;
+        : effectiveStatus === "disconnected" && pairedPeer
+          ? `it’s ${clock} · ${pairedPeer.deviceName} is disconnected`
+          : effectiveStatus === "paused" && pairedPeer
+            ? `it’s ${clock} · ${pairedPeer.deviceName} is paused`
+            : effectiveStatus === "searching" && pairedPeer
+              ? `it’s ${clock} · looking for ${pairedPeer.deviceName}…`
+              : `it’s ${clock} · ready to pair`;
 
   const peerEyebrow = "PAIRED PC";
 
@@ -426,11 +555,13 @@ export default function App() {
   const helperCopy =
     effectiveStatus === "connected" && pairedPeer
       ? `Sends your latest copied text straight to ${pairedPeer.deviceName}.`
-      : effectiveStatus === "paused"
-        ? "Auto-Sync is paused. Turn it back on below to send copied text."
-        : pairedPeer
-          ? `Waiting for ${pairedPeer.deviceName} on your local Wi-Fi.`
-          : "";
+      : effectiveStatus === "disconnected" && pairedPeer
+        ? `Disconnected from ${pairedPeer.deviceName}. Tap Reconnect to resume.`
+        : effectiveStatus === "paused"
+          ? "Auto-Sync is paused. Turn it back on below to send copied text."
+          : pairedPeer
+            ? `Waiting for ${pairedPeer.deviceName} on your local Wi-Fi.`
+            : "";
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -508,17 +639,31 @@ export default function App() {
                   </View>
 
                   <View style={styles.actionBlock}>
-                    <Pressable
-                      style={({ pressed }) => [
-                        styles.primaryButton,
-                        pressed && styles.primaryButtonPressed,
-                      ]}
-                      onPress={handleSendCopiedText}
-                    >
-                      <Text style={styles.primaryButtonLabel}>
-                        Send Copied Text
-                      </Text>
-                    </Pressable>
+                    {effectiveStatus === "disconnected" ? (
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.primaryButton,
+                          pressed && styles.primaryButtonPressed,
+                        ]}
+                        onPress={() => {
+                          void handleReconnect();
+                        }}
+                      >
+                        <Text style={styles.primaryButtonLabel}>Reconnect</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.primaryButton,
+                          pressed && styles.primaryButtonPressed,
+                        ]}
+                        onPress={handleSendCopiedText}
+                      >
+                        <Text style={styles.primaryButtonLabel}>
+                          Send Copied Text
+                        </Text>
+                      </Pressable>
+                    )}
                     <Text style={styles.helperText}>{helperCopy}</Text>
                   </View>
 
@@ -568,6 +713,63 @@ export default function App() {
                     trackColor={{ false: "#D6D3CD", true: VIOLET_SOFT }}
                     thumbColor={autoSync ? VIOLET : "#A8A29E"}
                   />
+                </View>
+
+                <View style={styles.divider} />
+
+                {/* Background Auto-Sync (WhatsApp & all apps) + Quick Settings Tile note */}
+                <View style={styles.bgSyncRow}>
+                  <View style={styles.syncCopy}>
+                    <View style={styles.bgSyncTitleRow}>
+                      <Text style={styles.syncTitle}>
+                        Background Auto-Sync
+                      </Text>
+                      <View
+                        style={[
+                          styles.bgStatusPill,
+                          bgAutoSyncEnabled
+                            ? styles.bgStatusPillActive
+                            : styles.bgStatusPillOff,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.bgStatusPillText,
+                            bgAutoSyncEnabled
+                              ? styles.bgStatusPillTextActive
+                              : styles.bgStatusPillTextOff,
+                          ]}
+                        >
+                          {bgAutoSyncEnabled ? "Active" : "Off"}
+                        </Text>
+                      </View>
+                    </View>
+                    <Text style={styles.syncSubtitle}>
+                      {bgAutoSyncEnabled
+                        ? "Copies in WhatsApp & other apps sync silently. You can also use the “Flick Clipboard” Quick Settings Tile."
+                        : "Enable Accessibility Auto-Sync for WhatsApp & all apps, or add the “Flick Clipboard” Quick Settings Tile."}
+                    </Text>
+                  </View>
+
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.enableButton,
+                      bgAutoSyncEnabled && styles.enableButtonSecondary,
+                      pressed && styles.switchPcButtonPressed,
+                    ]}
+                    onPress={() => {
+                      void handleOpenAccessibilitySettings();
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.enableButtonLabel,
+                        bgAutoSyncEnabled && styles.enableButtonLabelSecondary,
+                      ]}
+                    >
+                      {bgAutoSyncEnabled ? "Settings" : "Enable"}
+                    </Text>
+                  </Pressable>
                 </View>
               </>
             ) : (
@@ -633,15 +835,55 @@ export default function App() {
                 {pairedPeer.deviceName} · Wi-Fi
               </Text>
 
-              <Pressable
-                style={({ pressed }) => [
-                  styles.switchPcButton,
-                  pressed && styles.switchPcButtonPressed,
-                ]}
-                onPress={handleOpenScanner}
-              >
-                <Text style={styles.switchPcLabel}>Switch PC</Text>
-              </Pressable>
+              <View style={styles.footerActions}>
+                {effectiveStatus === "disconnected" ? (
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.switchPcButton,
+                      pressed && styles.switchPcButtonPressed,
+                    ]}
+                    onPress={() => {
+                      void handleReconnect();
+                    }}
+                  >
+                    <Text style={styles.switchPcLabel}>Reconnect</Text>
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.switchPcButton,
+                      pressed && styles.switchPcButtonPressed,
+                    ]}
+                    onPress={() => {
+                      void handleDisconnect();
+                    }}
+                  >
+                    <Text style={styles.switchPcLabel}>Disconnect</Text>
+                  </Pressable>
+                )}
+
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.switchPcButton,
+                    pressed && styles.switchPcButtonPressed,
+                  ]}
+                  onPress={handleOpenScanner}
+                >
+                  <Text style={styles.switchPcLabel}>Switch PC</Text>
+                </Pressable>
+
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.unpairButton,
+                    pressed && styles.unpairButtonPressed,
+                  ]}
+                  onPress={() => {
+                    void handleUnpair();
+                  }}
+                >
+                  <Text style={styles.unpairLabel}>Unpair</Text>
+                </Pressable>
+              </View>
             </View>
           )}
         </View>
@@ -1047,6 +1289,65 @@ const styles = StyleSheet.create({
   syncSubtitle: {
     fontSize: 13,
     color: INK_MUTED,
+    lineHeight: 18,
+  },
+  bgSyncRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    paddingHorizontal: 20,
+    paddingVertical: 16,
+  },
+  bgSyncTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 2,
+  },
+  bgStatusPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 4,
+    borderWidth: 1,
+  },
+  bgStatusPillActive: {
+    backgroundColor: EMERALD_SOFT,
+    borderColor: EMERALD_BORDER,
+  },
+  bgStatusPillOff: {
+    backgroundColor: STONE_SOFT,
+    borderColor: HAIRLINE,
+  },
+  bgStatusPillText: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  bgStatusPillTextActive: {
+    color: EMERALD_INK,
+  },
+  bgStatusPillTextOff: {
+    color: INK_MUTED,
+  },
+  enableButton: {
+    flexShrink: 0,
+    backgroundColor: VIOLET,
+    borderRadius: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  enableButtonSecondary: {
+    backgroundColor: SURFACE,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+  },
+  enableButtonLabel: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#FFFFFF",
+  },
+  enableButtonLabelSecondary: {
+    color: INK,
   },
   emptySection: {
     padding: 22,
@@ -1083,19 +1384,21 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   footerBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 12,
+    gap: 10,
     paddingTop: 14,
     borderTopWidth: 1,
     borderTopColor: HAIRLINE,
   },
   footerDevice: {
-    flex: 1,
     fontSize: 13,
     fontWeight: "500",
     color: INK_MUTED,
+  },
+  footerActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
   },
   switchPcButton: {
     flexShrink: 0,
@@ -1113,6 +1416,23 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "700",
     color: INK,
+  },
+  unpairButton: {
+    flexShrink: 0,
+    backgroundColor: DANGER_SOFT,
+    borderWidth: 1,
+    borderColor: DANGER_BORDER,
+    borderRadius: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  unpairButtonPressed: {
+    opacity: 0.8,
+  },
+  unpairLabel: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: DANGER_INK,
   },
   scannerRoot: {
     flex: 1,

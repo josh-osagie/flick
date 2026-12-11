@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="flick_accessibility_description">Detects when you copy text in other apps so Flick can silently sync it to your paired Windows PC over local Wi-Fi. Sensitive items and passwords are ignored.</string>
+</resources>

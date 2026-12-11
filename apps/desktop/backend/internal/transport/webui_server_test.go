@@ -92,6 +92,40 @@ func TestUIHandlerEmbeddedWebUIAndAPIPrecedence(t *testing.T) {
 		}
 	})
 
+	t.Run("same-origin POST /api/pause succeeds with loopback Origin header", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/pause", strings.NewReader(`{"paused":true}`))
+		if err != nil {
+			t.Fatalf("NewRequest failed: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", srv.URL)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/pause failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200/204 for same-origin POST /api/pause, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("foreign Origin on POST /api/pause is rejected with 403", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/pause", strings.NewReader(`{"paused":false}`))
+		if err != nil {
+			t.Fatalf("NewRequest failed: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://evil.example")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/pause failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for foreign origin, got %d", resp.StatusCode)
+		}
+	})
+
 	t.Run("unknown /api route returns 404, not index.html", func(t *testing.T) {
 		resp, err := client.Get(srv.URL + "/api/nonexistent")
 		if err != nil {

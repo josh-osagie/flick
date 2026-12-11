@@ -2554,7 +2554,7 @@ func withLocalCORS(next http.Handler) http.Handler {
 
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			if origin != "http://localhost:1420" && origin != "http://127.0.0.1:1420" {
+			if !isAllowedLocalOrigin(origin, r.Host) {
 				writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden origin"})
 				return
 			}
@@ -2584,6 +2584,13 @@ func withLocalCORS(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isAllowedLocalOrigin(origin, reqHost string) bool {
+	if origin == "http://localhost:1420" || origin == "http://127.0.0.1:1420" {
+		return true
+	}
+	return reqHost != "" && origin == "http://"+reqHost
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

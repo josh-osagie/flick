@@ -16,19 +16,15 @@ const guiSubsystem = process.argv.includes("--gui");
 
 function run(command, args, cwd, extraEnv = {}) {
   const isWinBatch = process.platform === "win32" && command === "pnpm";
+  const opts = {
+    cwd,
+    stdio: "inherit",
+    shell: isWinBatch,
+    env: { ...process.env, ...extraEnv },
+  };
   const result = isWinBatch
-    ? spawnSync([command, ...args].join(" "), {
-        cwd,
-        stdio: "inherit",
-        shell: true,
-        env: { ...process.env, ...extraEnv },
-      })
-    : spawnSync(command, args, {
-        cwd,
-        stdio: "inherit",
-        shell: false,
-        env: { ...process.env, ...extraEnv },
-      });
+    ? spawnSync([command, ...args].join(" "), opts)
+    : spawnSync(command, args, opts);
   if (result.error) {
     throw result.error;
   }

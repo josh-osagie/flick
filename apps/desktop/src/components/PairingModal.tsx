@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import { QRCodeSVG } from "qrcode.react";
-import { ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, RefreshCw, ShieldCheck, X } from "lucide-react";
 import type { QrPairingPayload } from "@flick/protocol";
 import { springs } from "@flick/ui-kit";
 import { getPairingQrPayload } from "../lib/bridge";
@@ -12,9 +12,36 @@ interface PairingModalProps {
 
 export function PairingModal({ onClose }: PairingModalProps) {
   const [payload, setPayload] = useState<QrPairingPayload | null>(null);
+  const [status, setStatus] = useState<"loading" | "ready" | "offline">("loading");
+
+  const loadQr = useCallback(async () => {
+    setStatus("loading");
+    const live = await getPairingQrPayload();
+    if (live) {
+      setPayload(live);
+      setStatus("ready");
+      return;
+    }
+    setPayload(null);
+    setStatus("offline");
+  }, []);
 
   useEffect(() => {
-    void getPairingQrPayload().then(setPayload);
+    let active = true;
+    setStatus("loading");
+    void getPairingQrPayload().then((live) => {
+      if (!active) return;
+      if (live) {
+        setPayload(live);
+        setStatus("ready");
+      } else {
+        setPayload(null);
+        setStatus("offline");
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -61,7 +88,7 @@ export function PairingModal({ onClose }: PairingModalProps) {
         </p>
 
         <div className="my-5 flex items-center justify-center rounded-2xl border-2 border-dashed border-violet-200 bg-[#FAF9F5] p-5">
-          {payload ? (
+          {status === "ready" && payload ? (
             <QRCodeSVG
               value={JSON.stringify(payload)}
               size={228}
@@ -69,12 +96,31 @@ export function PairingModal({ onClose }: PairingModalProps) {
               fgColor="#141416"
               level="L"
             />
+          ) : status === "offline" ? (
+            <div className="flex flex-col items-center py-6 text-center">
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-amber-100 text-amber-700">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <p className="text-sm font-bold text-[#141416]">Flick daemon is offline</p>
+              <p className="mt-1 max-w-[230px] text-xs leading-relaxed text-stone-500">
+                Start <code className="rounded bg-stone-200/70 px-1 py-0.5 text-[11px] text-[#141416]">flickd</code> on
+                this PC, then retry to generate a live pairing QR.
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadQr()}
+                className="mt-4 inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#141416] px-4 py-2 text-xs font-semibold text-white transition hover:bg-stone-800"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry
+              </button>
+            </div>
           ) : (
             <div className="h-[188px] w-[188px] animate-pulse rounded-xl bg-stone-200" />
           )}
         </div>
 
-        {payload && (
+        {status === "ready" && payload && (
           <div className="rounded-2xl border border-stone-200 bg-[#FAF9F5] px-3.5 py-2.5 font-mono text-[11px] text-stone-500">
             <div className="flex items-center justify-between">
               <span>LAN Endpoint</span>

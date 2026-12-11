@@ -24,6 +24,18 @@ export interface SessionStatus {
   lastError?: string;
 }
 
+export interface MobileTransferHistoryItem {
+  id: string;
+  direction: "incoming" | "outgoing";
+  kind: "text" | "image" | "file";
+  peerName: string;
+  previewText?: string;
+  fileName?: string;
+  sizeBytes: number;
+  elapsedMs: number;
+  timestampMs: number;
+}
+
 interface FlickNativeModuleSpec {
   pairWithQrJson(qrJson: string, deviceName: string): Promise<PairWithQrResult>;
   getPairedPeer(): Promise<unknown | null>;
@@ -38,6 +50,9 @@ interface FlickNativeModuleSpec {
   sendClipboardText(text: string): Promise<boolean>;
   setPaused(paused: boolean): Promise<void>;
   getSessionStatus(): Promise<SessionStatus>;
+  getTransferHistory(): Promise<MobileTransferHistoryItem[]>;
+  clearTransferHistory(): Promise<void>;
+  rebeamHistoryText(text: string): Promise<boolean>;
 }
 
 const nativeModule = requireOptionalNativeModule<FlickNativeModuleSpec>("FlickNative");
@@ -127,4 +142,22 @@ export async function getSessionStatus(): Promise<SessionStatus> {
     return { status: "unpaired" };
   }
   return nativeModule.getSessionStatus();
+}
+
+export async function getTransferHistory(): Promise<MobileTransferHistoryItem[]> {
+  if (!nativeModule) {
+    return [];
+  }
+  return nativeModule.getTransferHistory();
+}
+
+export async function clearTransferHistory(): Promise<void> {
+  if (!nativeModule) {
+    return;
+  }
+  return nativeModule.clearTransferHistory();
+}
+
+export async function rebeamHistoryText(text: string): Promise<boolean> {
+  return getNativeModuleOrThrow().rebeamHistoryText(text);
 }

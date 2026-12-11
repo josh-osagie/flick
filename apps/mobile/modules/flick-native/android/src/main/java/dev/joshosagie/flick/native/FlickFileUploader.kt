@@ -63,6 +63,7 @@ class FlickFileUploader(
     private val pairingClient: FlickPairingClient,
     private val discoveryClient: FlickDiscoveryClient,
     private val controlClient: FlickControlClient,
+    private val historyStore: FlickHistoryStore = FlickHistoryStore(context),
 ) {
     companion object {
         private const val STREAM_BUFFER_BYTES = 256 * 1024 // 256 KB flat buffer
@@ -280,7 +281,7 @@ class FlickFileUploader(
                 computeSpeed(exactSize, startNs)
             }
 
-            return UploadResult(
+            val uploadResult = UploadResult(
                 id = respJson.optString("id", transferId),
                 fileName = respJson.optString("fileName", fileName),
                 savedPath = respJson.optString("savedPath", "").ifEmpty { null },
@@ -290,6 +291,21 @@ class FlickFileUploader(
                 copiedToClipboard = respJson.optBoolean("copiedToClipboard", true),
                 peerName = endpoint.deviceName ?: peer.deviceName,
             )
+
+            val kind = if (mimeType.startsWith("image/", ignoreCase = true)) "image" else "file"
+            historyStore.prepend(
+                TransferHistoryRecord(
+                    id = uploadResult.id,
+                    direction = "outgoing",
+                    kind = kind,
+                    peerName = uploadResult.peerName,
+                    fileName = uploadResult.fileName,
+                    sizeBytes = uploadResult.sizeBytes,
+                    elapsedMs = uploadResult.elapsedMs,
+                    timestampMs = System.currentTimeMillis(),
+                ),
+            )
+            return uploadResult
         }
     }
 

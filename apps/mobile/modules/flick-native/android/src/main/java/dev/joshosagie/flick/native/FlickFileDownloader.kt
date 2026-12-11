@@ -318,7 +318,16 @@ class FlickFileDownloader(
     }
 
     private fun resolveCollisionFile(dir: File, safeName: String): File {
-        var candidate = File(dir, safeName)
+        val canonicalDirPrefix = dir.canonicalPath + File.separator
+        fun verifiedCandidate(name: String): File {
+            val file = File(dir, name)
+            if (!file.canonicalPath.startsWith(canonicalDirPrefix)) {
+                throw IOException("Refusing to write outside target directory")
+            }
+            return file
+        }
+
+        var candidate = verifiedCandidate(safeName)
         if (!candidate.exists()) return candidate
 
         val dotIdx = safeName.lastIndexOf('.')
@@ -326,10 +335,10 @@ class FlickFileDownloader(
         val ext = if (dotIdx > 0) safeName.substring(dotIdx) else ""
 
         for (i in 1..10_000) {
-            candidate = File(dir, "$stem ($i)$ext")
+            candidate = verifiedCandidate("$stem ($i)$ext")
             if (!candidate.exists()) return candidate
         }
-        return File(dir, "${UUID.randomUUID()}-$safeName")
+        return verifiedCandidate("${UUID.randomUUID()}-$safeName")
     }
 
     @Suppress("DEPRECATION")

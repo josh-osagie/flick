@@ -127,6 +127,36 @@ class FlickNativeModule : Module() {
             }
         }
 
+        AsyncFunction("getTransferHistory") {
+            requireBridge().getTransferHistory().map { item ->
+                buildMap<String, Any> {
+                    put("id", item.id)
+                    put("direction", item.direction)
+                    put("kind", item.kind)
+                    put("peerName", item.peerName)
+                    item.previewText?.let { put("previewText", it) }
+                    item.fileName?.let { put("fileName", it) }
+                    put("sizeBytes", item.sizeBytes.toDouble())
+                    put("elapsedMs", item.elapsedMs.toDouble())
+                    put("timestampMs", item.timestampMs.toDouble())
+                }
+            }
+        }
+
+        AsyncFunction("clearTransferHistory") {
+            requireBridge().clearTransferHistory()
+        }
+
+        AsyncFunction("rebeamHistoryText") { text: String ->
+            try {
+                requireBridge().rebeamHistoryText(text)
+            } catch (e: IllegalStateException) {
+                throw CodedException("ERR_NOT_CONNECTED", e.message ?: "Not connected to paired PC", e)
+            } catch (e: Exception) {
+                throw CodedException("ERR_REBEAM_TEXT", e.message ?: "Failed to re-beam text", e)
+            }
+        }
+
         OnDestroy {
             if (!FlickSyncService.isRunning) {
                 bridgeInstance?.disconnectPeer()

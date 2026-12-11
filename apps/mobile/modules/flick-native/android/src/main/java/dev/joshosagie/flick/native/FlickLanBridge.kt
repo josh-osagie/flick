@@ -20,8 +20,9 @@ class FlickLanBridge(private val context: Context) {
     private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private val pairingClient = FlickPairingClient(context)
     private val discoveryClient = FlickDiscoveryClient(context)
-    private val controlClient = FlickControlClient(context, pairingClient, discoveryClient)
-    private val fileUploader = FlickFileUploader(context, pairingClient, discoveryClient, controlClient)
+    private val historyStore = FlickHistoryStore(context)
+    private val controlClient = FlickControlClient(context, pairingClient, discoveryClient, historyStore)
+    private val fileUploader = FlickFileUploader(context, pairingClient, discoveryClient, controlClient, historyStore)
 
     fun getLocalIdentity(): LocalDeviceIdentity = pairingClient.getOrCreateIdentity()
 
@@ -97,6 +98,15 @@ class FlickLanBridge(private val context: Context) {
         controlClient.sendClipboardImageImmediate(bytes, mimeType, fileName)
 
     fun getFileUploader(): FlickFileUploader = fileUploader
+
+    fun getTransferHistory(): List<TransferHistoryRecord> = historyStore.list()
+
+    fun clearTransferHistory() {
+        historyStore.clear()
+    }
+
+    fun rebeamHistoryText(text: String): Boolean =
+        controlClient.sendClipboardText(text, bypassEchoGuard = true)
 
     fun isSensitiveClip(description: ClipDescription?): Boolean {
         if (description == null) return false

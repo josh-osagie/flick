@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   AppState,
@@ -11,6 +11,7 @@ import {
   StyleSheet,
   Switch,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import {
@@ -22,19 +23,23 @@ import * as Clipboard from "expo-clipboard";
 import { useFonts } from "expo-font";
 import { QrPairingPayloadSchema, type PairedPeer } from "@flick/protocol";
 import {
+  clearTransferHistory,
   connectToPairedPeer,
   disconnectPeer,
   getPairedPeer,
   getSessionStatus,
+  getTransferHistory,
   isAutoSyncEnabled,
   isFlickNativeAvailable,
   openAccessibilitySettings,
   pairWithQrJson,
+  rebeamHistoryText,
   sendClipboardText,
   setPaused,
   startBackgroundService,
   stopBackgroundService,
   unpairPeer,
+  type MobileTransferHistoryItem,
   type SessionStatus,
 } from "./modules/flick-native";
 
@@ -103,6 +108,12 @@ function extractErrorMessage(err: unknown): string {
   return String(err || "Something went wrong");
 }
 
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export default function App() {
   const [fontsLoaded] = useFonts({
     "Caveat-SemiBold": require("./assets/fonts/Caveat-SemiBold.ttf"),
@@ -118,6 +129,9 @@ export default function App() {
   const [autoSync, setAutoSync] = useState(true);
   const [bgAutoSyncEnabled, setBgAutoSyncEnabled] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState>(null);
+  const [history, setHistory] = useState<MobileTransferHistoryItem[]>([]);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [copiedHistoryId, setCopiedHistoryId] = useState<string | null>(null);
 
   const [scannerOpen, setScannerOpen] = useState(false);
   const [pairingPhase, setPairingPhase] = useState<PairingPhase>({
@@ -163,6 +177,18 @@ export default function App() {
     }
   }, []);
 
+  const refreshHistory = useCallback(async () => {
+    if (!isFlickNativeAvailable()) {
+      return;
+    }
+    try {
+      const items = await getTransferHistory();
+      setHistory(items);
+    } catch {
+      // Ignore transient history read errors.
+    }
+  }, []);
+
   const loadPairedPeer = useCallback(async () => {
     setLoadingPeer(true);
     try {
@@ -192,28 +218,32 @@ export default function App() {
   useEffect(() => {
     void loadPairedPeer();
     void refreshAutoSyncPermission();
-  }, [loadPairedPeer, refreshAutoSyncPermission]);
+    void refreshHistory();
+  }, [loadPairedPeer, refreshAutoSyncPermission, refreshHistory]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
       if (nextState === "active") {
         void refreshAutoSyncPermission();
         void refreshSessionStatus();
+        void refreshHistory();
       }
     });
     return () => subscription.remove();
-  }, [refreshAutoSyncPermission, refreshSessionStatus]);
+  }, [refreshAutoSyncPermission, refreshSessionStatus, refreshHistory]);
 
   useEffect(() => {
     if (!pairedPeer || !isFlickNativeAvailable()) {
       return;
     }
     void refreshSessionStatus();
+    void refreshHistory();
     const timer = setInterval(() => {
       void refreshSessionStatus();
+      void refreshHistory();
     }, 1500);
     return () => clearInterval(timer);
-  }, [pairedPeer, refreshSessionStatus]);
+  }, [pairedPeer, refreshSessionStatus, refreshHistory]);
 
   useEffect(() => {
     if (!feedback || feedback.tone !== "success") {
@@ -400,6 +430,7 @@ export default function App() {
         tone: "success",
         text: `Sent to ${pairedPeer.deviceName}.`,
       });
+      void refreshHistory();
     } catch {
       setFeedback({
         tone: "error",
@@ -504,6 +535,86 @@ export default function App() {
       });
     }
   };
+
+  const handleCopyHistoryItem = async (item: MobileTransferHistoryItem) => {
+    const copyValue = item.previewText ?? item.fileName;
+    if (!copyValue) return;
+    try {
+      await Clipboard.setStringAsync(copyValue);
+      setCopiedHistoryId(item.id);
+      setTimeout(() => {
+        setCopiedHistoryId((cur) => (cur === item.id ? null : cur));
+      }, 1400);
+    } catch {
+      setFeedback({
+        tone: "error",
+        text: "Couldn't copy item to clipboard.",
+      });
+    }
+  };
+
+  const handleRebeamHistoryItem = async (item: MobileTransferHistoryItem) => {
+    if (!item.previewText) return;
+    if (!pairedPeer) {
+      setFeedback({
+        tone: "info",
+        text: "Pair your PC first to re-beam items.",
+      });
+      return;
+    }
+    if (sessionStatus.status !== "connected") {
+      setFeedback({
+        tone: "info",
+        text: `Still connecting to ${pairedPeer.deviceName}…`,
+      });
+      return;
+    }
+    try {
+      const sent = await rebeamHistoryText(item.previewText);
+      if (sent) {
+        setFeedback({
+          tone: "success",
+          text: `Re-beamed to ${pairedPeer.deviceName}.`,
+        });
+        void refreshHistory();
+      } else {
+        setFeedback({
+          tone: "info",
+          text: "Auto-Sync is paused. Resume it to re-beam.",
+        });
+      }
+    } catch {
+      setFeedback({
+        tone: "error",
+        text: `Couldn't re-beam to ${pairedPeer.deviceName}.`,
+      });
+    }
+  };
+
+  const handleClearHistory = async () => {
+    try {
+      await clearTransferHistory();
+      setHistory([]);
+      setHistoryQuery("");
+    } catch {
+      setFeedback({
+        tone: "error",
+        text: "Couldn't clear history.",
+      });
+    }
+  };
+
+  const filteredHistory = useMemo(() => {
+    const q = historyQuery.trim().toLowerCase();
+    if (!q) return history;
+    return history.filter((item) => {
+      const haystack = [item.previewText, item.fileName, item.peerName, item.kind]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [history, historyQuery]);
 
   const effectiveStatus = loadingPeer
     ? "checking"
@@ -831,6 +942,115 @@ export default function App() {
               </View>
             )}
           </View>
+
+          {/* Recent Transfer History */}
+          {(pairedPeer || history.length > 0) && (
+            <View style={styles.historyPanel}>
+              <View style={styles.historyHeader}>
+                <Text style={styles.historyEyebrow}>
+                  RECENT HISTORY · {history.length}
+                </Text>
+                {history.length > 0 && (
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.historyClearButton,
+                      pressed && styles.switchPcButtonPressed,
+                    ]}
+                    onPress={() => {
+                      void handleClearHistory();
+                    }}
+                  >
+                    <Text style={styles.historyClearText}>Clear</Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {history.length > 0 && (
+                <TextInput
+                  style={styles.historySearchInput}
+                  value={historyQuery}
+                  onChangeText={setHistoryQuery}
+                  placeholder="Search history…"
+                  placeholderTextColor={INK_MUTED}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+              )}
+
+              {filteredHistory.length === 0 ? (
+                <Text style={styles.historyEmpty}>
+                  {historyQuery.trim()
+                    ? `No matches for "${historyQuery.trim()}".`
+                    : "Recent text, screenshots, and files will appear here."}
+                </Text>
+              ) : (
+                <View style={styles.historyList}>
+                  {filteredHistory.map((item, idx) => {
+                    const isIncoming = item.direction === "incoming";
+                    const isCopied = copiedHistoryId === item.id;
+                    const label = item.fileName ?? item.previewText ?? "(empty)";
+                    return (
+                      <View
+                        key={item.id}
+                        style={[
+                          styles.historyRow,
+                          idx > 0 && styles.historyRowBorder,
+                        ]}
+                      >
+                        <View style={styles.historyRowMain}>
+                          <Text style={styles.historyTitle} numberOfLines={1}>
+                            {isIncoming ? "↓ " : "↑ "}
+                            {label}
+                          </Text>
+                          <Text style={styles.historyMeta} numberOfLines={1}>
+                            {isIncoming ? item.peerName : `To ${item.peerName}`} ·{" "}
+                            {formatSize(item.sizeBytes)} · {item.elapsedMs}ms
+                          </Text>
+                        </View>
+
+                        <View style={styles.historyRowActions}>
+                          {item.kind === "text" && item.previewText ? (
+                            <Pressable
+                              style={({ pressed }) => [
+                                styles.historyActionBtn,
+                                styles.historyRebeamBtn,
+                                pressed && styles.switchPcButtonPressed,
+                              ]}
+                              onPress={() => {
+                                void handleRebeamHistoryItem(item);
+                              }}
+                            >
+                              <Text style={styles.historyRebeamText}>Re-Beam</Text>
+                            </Pressable>
+                          ) : null}
+
+                          <Pressable
+                            style={({ pressed }) => [
+                              styles.historyActionBtn,
+                              isCopied && styles.historyCopiedBtn,
+                              pressed && styles.switchPcButtonPressed,
+                            ]}
+                            onPress={() => {
+                              void handleCopyHistoryItem(item);
+                            }}
+                          >
+                            <Text
+                              style={[
+                                styles.historyActionText,
+                                isCopied && styles.historyCopiedText,
+                              ]}
+                            >
+                              {isCopied ? "Copied" : "Copy"}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+          )}
 
           {/* Clean Footer Bar */}
           {pairedPeer && (
@@ -1576,5 +1796,110 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "700",
     color: "#FFFFFF",
+  },
+  historyPanel: {
+    backgroundColor: SURFACE,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    borderRadius: 12,
+    padding: 16,
+    gap: 10,
+  },
+  historyHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  historyEyebrow: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.8,
+    color: INK_MUTED,
+  },
+  historyClearButton: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  historyClearText: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: INK_MUTED,
+  },
+  historySearchInput: {
+    backgroundColor: PAPER,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 13,
+    color: INK,
+  },
+  historyEmpty: {
+    fontSize: 13,
+    color: INK_MUTED,
+    paddingVertical: 8,
+  },
+  historyList: {
+    gap: 0,
+  },
+  historyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingVertical: 10,
+  },
+  historyRowBorder: {
+    borderTopWidth: 1,
+    borderTopColor: HAIRLINE,
+  },
+  historyRowMain: {
+    flex: 1,
+    gap: 2,
+  },
+  historyTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: INK,
+  },
+  historyMeta: {
+    fontSize: 11,
+    color: INK_MUTED,
+  },
+  historyRowActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  historyActionBtn: {
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    backgroundColor: SURFACE,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  historyActionText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: INK,
+  },
+  historyRebeamBtn: {
+    borderColor: "#DDD6FE",
+    backgroundColor: VIOLET_SOFT,
+  },
+  historyRebeamText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: VIOLET_DEEP,
+  },
+  historyCopiedBtn: {
+    borderColor: EMERALD_BORDER,
+    backgroundColor: EMERALD_SOFT,
+  },
+  historyCopiedText: {
+    color: EMERALD_INK,
   },
 });

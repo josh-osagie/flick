@@ -58,6 +58,7 @@ class FlickControlClient(
     private val context: Context,
     private val pairingClient: FlickPairingClient,
     private val discoveryClient: FlickDiscoveryClient,
+    private val historyStore: FlickHistoryStore = FlickHistoryStore(context),
 ) {
     companion object {
         private const val PROTOCOL_VERSION = 1
@@ -281,17 +282,34 @@ class FlickControlClient(
             ?: throw IllegalStateException("No paired PC — open Flick to pair")
 
         val identity = pairingClient.getOrCreateIdentity()
+        val id = UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
+        val startNs = System.nanoTime()
         val hash = sha256Hex(text)
         val frame = JSONObject().apply {
             put("type", "clip_text")
-            put("id", UUID.randomUUID().toString())
+            put("id", id)
             put("originDeviceId", identity.deviceId)
             put("text", text)
             put("sha256", hash)
-            put("timestampMs", System.currentTimeMillis())
+            put("timestampMs", ts)
         }.toString()
 
-        return sendControlFrameImmediate(peer, identity, frame, timeoutMs)
+        val peerName = sendControlFrameImmediate(peer, identity, frame, timeoutMs)
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        historyStore.prepend(
+            TransferHistoryRecord(
+                id = id,
+                direction = "outgoing",
+                kind = "text",
+                peerName = peerName,
+                previewText = text,
+                sizeBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
+                elapsedMs = elapsedMs,
+                timestampMs = ts,
+            ),
+        )
+        return peerName
     }
 
     /**
@@ -317,22 +335,39 @@ class FlickControlClient(
         val peer = pairingClient.getPinnedPeer()
             ?: throw IllegalStateException("No paired PC — open Flick to pair")
         val identity = pairingClient.getOrCreateIdentity()
+        val id = UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
+        val startNs = System.nanoTime()
         val hash = sha256Hex(bytes)
         val normalizedMime = mimeType.ifBlank { "image/png" }
-        val normalizedName = fileName.ifBlank { "screenshot-${System.currentTimeMillis()}.png" }
+        val normalizedName = fileName.ifBlank { "screenshot-$ts.png" }
         val frame = JSONObject().apply {
             put("type", "clip_image")
-            put("id", UUID.randomUUID().toString())
+            put("id", id)
             put("originDeviceId", identity.deviceId)
             put("mimeType", normalizedMime)
             put("fileName", normalizedName)
             put("dataBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
             put("sizeBytes", bytes.size)
             put("sha256", hash)
-            put("timestampMs", System.currentTimeMillis())
+            put("timestampMs", ts)
         }.toString()
 
-        return sendControlFrameImmediate(peer, identity, frame, timeoutMs)
+        val peerName = sendControlFrameImmediate(peer, identity, frame, timeoutMs)
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        historyStore.prepend(
+            TransferHistoryRecord(
+                id = id,
+                direction = "outgoing",
+                kind = "image",
+                peerName = peerName,
+                fileName = normalizedName,
+                sizeBytes = bytes.size.toLong(),
+                elapsedMs = elapsedMs,
+                timestampMs = ts,
+            ),
+        )
+        return peerName
     }
 
     private fun sendControlFrameImmediate(
@@ -467,13 +502,13 @@ class FlickControlClient(
      * Returns `true` if queued onto the WebSocket, `false` if suppressed (paused, empty, or EchoGuard).
      * Throws [IllegalStateException] if not currently connected to the paired desktop.
      */
-    fun sendClipboardText(text: String): Boolean {
+    fun sendClipboardText(text: String, bypassEchoGuard: Boolean = false): Boolean {
         if (paused || text.isEmpty()) {
             return false
         }
 
         val hash = sha256Hex(text)
-        if (echoGuard.shouldSuppressOutgoing(hash)) {
+        if (!bypassEchoGuard && echoGuard.shouldSuppressOutgoing(hash)) {
             return false
         }
 
@@ -483,18 +518,34 @@ class FlickControlClient(
         }
 
         val identity = pairingClient.getOrCreateIdentity()
+        val id = UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
         val frame = JSONObject().apply {
             put("type", "clip_text")
-            put("id", UUID.randomUUID().toString())
+            put("id", id)
             put("originDeviceId", identity.deviceId)
             put("text", text)
             put("sha256", hash)
-            put("timestampMs", System.currentTimeMillis())
+            put("timestampMs", ts)
         }.toString()
 
         if (!socket.send(frame)) {
             throw IllegalStateException("Failed to enqueue clipboard frame on Control Lane")
         }
+
+        val peerName = activePeerName ?: pairingClient.getPinnedPeer()?.deviceName ?: "Windows PC"
+        historyStore.prepend(
+            TransferHistoryRecord(
+                id = id,
+                direction = "outgoing",
+                kind = "text",
+                peerName = peerName,
+                previewText = text,
+                sizeBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
+                elapsedMs = latencyMs ?: 4L,
+                timestampMs = ts,
+            ),
+        )
         return true
     }
 
@@ -736,6 +787,21 @@ class FlickControlClient(
                 val hash = obj.optString("sha256", "").ifEmpty { sha256Hex(text) }
                 // Mark before writing to Android clipboard to prevent any echo loop.
                 echoGuard.markReceived(hash)
+                val id = obj.optString("id", "").ifBlank { UUID.randomUUID().toString() }
+                val ts = obj.optLong("timestampMs", 0L).let { if (it > 0L) it else System.currentTimeMillis() }
+                val peerName = activePeerName ?: pairingClient.getPinnedPeer()?.deviceName ?: "Windows PC"
+                historyStore.prepend(
+                    TransferHistoryRecord(
+                        id = id,
+                        direction = "incoming",
+                        kind = "text",
+                        peerName = peerName,
+                        previewText = text,
+                        sizeBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
+                        elapsedMs = latencyMs ?: 4L,
+                        timestampMs = ts,
+                    ),
+                )
                 mainHandler.post {
                     try {
                         clipboard.setPrimaryClip(ClipData.newPlainText("Flick", text))
@@ -808,6 +874,20 @@ class FlickControlClient(
                     put("sha256Verified", result.sha256Verified)
                 }.toString()
                 (activeSocket ?: webSocket).send(completeFrame)
+
+                val kind = if (result.mimeType.startsWith("image/", ignoreCase = true)) "image" else "file"
+                historyStore.prepend(
+                    TransferHistoryRecord(
+                        id = result.id,
+                        direction = "incoming",
+                        kind = kind,
+                        peerName = activePeerName ?: peer.deviceName,
+                        fileName = offer.fileName,
+                        sizeBytes = offer.sizeBytes,
+                        elapsedMs = result.elapsedMs,
+                        timestampMs = System.currentTimeMillis(),
+                    ),
+                )
             } catch (e: Exception) {
                 val failedFrame = JSONObject().apply {
                     put("type", "transfer_failed")
@@ -849,12 +929,31 @@ class FlickControlClient(
             else -> ".png"
         }
         val rawFileName = obj.optString("fileName", "").trim()
-            .substringAfterLast('/')
-            .substringAfterLast('\\')
-            .ifBlank { "flick-screenshot-${System.currentTimeMillis()}$ext" }
-        val fileName = if (rawFileName.contains('.')) rawFileName else "$rawFileName$ext"
+        val sanitizedName = if (rawFileName.isBlank()) {
+            "flick-screenshot-${System.currentTimeMillis()}$ext"
+        } else {
+            FlickFileDownloader.sanitizeFileName(rawFileName)
+        }
+        val fileName = if (sanitizedName.contains('.')) sanitizedName else "$sanitizedName$ext"
 
+        val startNs = System.nanoTime()
         val savedUri = saveReceivedImageToGallery(bytes, fileName, mimeType) ?: return
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        val id = obj.optString("id", "").ifBlank { UUID.randomUUID().toString() }
+        val ts = obj.optLong("timestampMs", 0L).let { if (it > 0L) it else System.currentTimeMillis() }
+        val peerName = activePeerName ?: pairingClient.getPinnedPeer()?.deviceName ?: "Windows PC"
+        historyStore.prepend(
+            TransferHistoryRecord(
+                id = id,
+                direction = "incoming",
+                kind = "image",
+                peerName = peerName,
+                fileName = fileName,
+                sizeBytes = bytes.size.toLong(),
+                elapsedMs = elapsedMs,
+                timestampMs = ts,
+            ),
+        )
         mainHandler.post {
             try {
                 val clip = ClipData.newUri(context.contentResolver, "Flick Screenshot", savedUri)
@@ -899,6 +998,10 @@ class FlickControlClient(
                 val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
                 val flickDir = File(picturesDir, "Flick").apply { mkdirs() }
                 val targetFile = File(flickDir, fileName)
+                val canonicalDir = flickDir.canonicalPath
+                if (!targetFile.canonicalPath.startsWith(canonicalDir + File.separator)) {
+                    return null
+                }
                 FileOutputStream(targetFile).use { out ->
                     out.write(bytes)
                     out.flush()

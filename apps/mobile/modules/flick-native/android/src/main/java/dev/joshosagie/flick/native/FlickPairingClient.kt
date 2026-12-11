@@ -92,6 +92,55 @@ class FlickPairingClient(private val context: Context) {
             val wrapped = b64.chunked(64).joinToString("\n")
             return "-----BEGIN CERTIFICATE-----\n$wrapped\n-----END CERTIFICATE-----\n"
         }
+
+        fun isValidLanIpLiteral(ip: String): Boolean {
+            if (ip.isEmpty()) return false
+            return if (ip.contains(':')) {
+                isValidIpv6Literal(ip)
+            } else {
+                isValidIpv4Literal(ip)
+            }
+        }
+
+        private fun isValidIpv4Literal(ip: String): Boolean {
+            val parts = ip.split('.')
+            if (parts.size != 4) return false
+            for (part in parts) {
+                if (part.isEmpty() || part.length > 3) return false
+                if (part.length > 1 && part[0] == '0') return false
+                if (!part.all { it in '0'..'9' }) return false
+                val value = part.toIntOrNull() ?: return false
+                if (value !in 0..255) return false
+            }
+            return true
+        }
+
+        private fun isValidIpv6Literal(ip: String): Boolean {
+            if (ip.length !in 2..39) return false
+            if (!ip.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }) return false
+            if (ip.contains(":::")) return false
+            if (ip.startsWith(':') && !ip.startsWith("::")) return false
+            if (ip.endsWith(':') && !ip.endsWith("::")) return false
+
+            val firstDoubleColon = ip.indexOf("::")
+            if (firstDoubleColon != ip.lastIndexOf("::")) return false
+
+            fun isValidGroup(group: String): Boolean =
+                group.length in 1..4 && group.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+            return if (firstDoubleColon == -1) {
+                val groups = ip.split(':')
+                groups.size == 8 && groups.all(::isValidGroup)
+            } else {
+                val left = ip.substring(0, firstDoubleColon)
+                val right = ip.substring(firstDoubleColon + 2)
+                val leftGroups = if (left.isEmpty()) emptyList() else left.split(':')
+                val rightGroups = if (right.isEmpty()) emptyList() else right.split(':')
+                (leftGroups.size + rightGroups.size) < 8 &&
+                    leftGroups.all(::isValidGroup) &&
+                    rightGroups.all(::isValidGroup)
+            }
+        }
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -120,8 +169,11 @@ class FlickPairingClient(private val context: Context) {
         val pairingToken = obj.optString("pairingToken", "").trim()
         val expiresAtMs = obj.optLong("expiresAtMs", 0L)
 
-        if (ip.isEmpty() || port !in 1..65535) {
+        if (port !in 1..65535) {
             throw PairingException("QR payload contains invalid LAN endpoint")
+        }
+        if (!isValidLanIpLiteral(ip)) {
+            throw PairingException("QR payload contains invalid LAN IP address")
         }
         if (deviceId.isEmpty() || deviceName.isEmpty() || platform.isEmpty()) {
             throw PairingException("QR payload missing device metadata")
@@ -177,11 +229,15 @@ class FlickPairingClient(private val context: Context) {
         if (System.currentTimeMillis() > payload.expiresAtMs) {
             throw PairingException("Pairing QR code has expired")
         }
+        if (!isValidLanIpLiteral(payload.ip)) {
+            throw PairingException("QR payload contains invalid LAN IP address")
+        }
 
         val identity = getOrCreateIdentity()
         val effectiveDeviceName = deviceNameOverride?.trim()?.takeIf { it.isNotEmpty() } ?: identity.deviceName
         val sslContext = createServerPinnedSslContext(payload.certFingerprint)
-        val endpoint = URL("https://${payload.ip}:${payload.port}/pair")
+        val urlHost = if (payload.ip.contains(':')) "[${payload.ip}]" else payload.ip
+        val endpoint = URL("https://$urlHost:${payload.port}/pair")
 
         val conn = (endpoint.openConnection() as HttpsURLConnection).apply {
             sslSocketFactory = sslContext.socketFactory

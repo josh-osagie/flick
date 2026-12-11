@@ -344,6 +344,13 @@ func (s *AppState) Unpair() error {
 		_ = conn.Close()
 	}
 
+	s.stagingMu.Lock()
+	for id, tr := range s.stagedTransfers {
+		_ = os.Remove(tr.TempPath)
+		delete(s.stagedTransfers, id)
+	}
+	s.stagingMu.Unlock()
+
 	s.mu.Lock()
 	s.pairedPeer = nil
 	s.latencyMs = nil

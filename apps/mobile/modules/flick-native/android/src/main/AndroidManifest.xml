@@ -86,7 +86,7 @@
         <!-- Ticket 09: Lightweight AccessibilityService for Personal Auto-Sync -->
         <service
             android:name="dev.joshosagie.flick.native.FlickClipboardAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="Flick Auto-Sync"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>

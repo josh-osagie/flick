@@ -52,7 +52,7 @@ class FlickClipboardAccessibilityService : AccessibilityService() {
         if (event.packageName?.toString() == packageName) return
 
         val bridge = FlickBridgeHolder.get(applicationContext)
-        if (bridge.isPaused() || bridge.getPinnedDesktopPeer() == null) {
+        if (bridge.isPaused() || bridge.getPinnedDesktopPeer() == null || bridge.getSessionStatus().status == "disconnected") {
             return
         }
 
@@ -72,7 +72,7 @@ class FlickClipboardAccessibilityService : AccessibilityService() {
 
         // Brief settle delay so the source app completes ClipboardManager.setPrimaryClip().
         mainHandler.postDelayed({
-            if (bridge.isPaused() || bridge.getPinnedDesktopPeer() == null) {
+            if (bridge.isPaused() || bridge.getPinnedDesktopPeer() == null || bridge.getSessionStatus().status == "disconnected") {
                 return@postDelayed
             }
             try {

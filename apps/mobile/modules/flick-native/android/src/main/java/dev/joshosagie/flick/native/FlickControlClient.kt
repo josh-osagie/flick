@@ -185,6 +185,10 @@ class FlickControlClient(
     }
 
     fun disconnectPeer() {
+        shouldRun = false
+        connected = false
+        latencyMs = null
+        lastError = null
         scheduler.execute {
             shouldRun = false
             generation++

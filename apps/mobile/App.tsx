@@ -464,7 +464,11 @@ export default function App() {
       return;
     }
     try {
-      await startBackgroundService();
+      try {
+        await startBackgroundService();
+      } catch {
+        // Continue with direct socket connection even if OS restricts foreground service start.
+      }
       await connectToPairedPeer();
       await refreshSessionStatus();
       setFeedback({

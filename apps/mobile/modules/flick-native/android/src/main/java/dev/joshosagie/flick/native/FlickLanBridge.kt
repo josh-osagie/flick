@@ -100,11 +100,12 @@ class FlickLanBridge(private val context: Context) {
 
     fun isSensitiveClip(description: ClipDescription?): Boolean {
         if (description == null) return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+        val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ClipDescription.EXTRA_IS_SENSITIVE
         } else {
-            false
+            "android.content.extra.IS_SENSITIVE"
         }
+        return description.extras?.getBoolean(key, false) == true
     }
 
     fun writeIncomingText(text: String) {

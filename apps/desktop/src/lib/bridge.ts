@@ -1,7 +1,6 @@
 import {
   DEFAULT_LAN_PORT,
   MAX_HISTORY_ITEMS,
-  PROTOCOL_VERSION,
   type ActiveTransfer,
   type DesktopSnapshot,
   type QrPairingPayload,
@@ -95,22 +94,8 @@ export function subscribeDesktopSnapshots(
   };
 }
 
-export async function getPairingQrPayload(): Promise<QrPairingPayload> {
-  const live = await fetchBackend<QrPairingPayload>("/pairing-qr", { method: "POST" });
-  if (live) {
-    return live;
-  }
-  return {
-    v: PROTOCOL_VERSION,
-    ip: "192.168.1.42",
-    port: DEFAULT_LAN_PORT,
-    deviceId: "win-desktop-01",
-    deviceName: "Joshua-PC",
-    platform: "windows",
-    certFingerprint: "ed25519:3f12:8c4a:09ef:61d2",
-    pairingToken: crypto.randomUUID().replaceAll("-", ""),
-    expiresAtMs: Date.now() + 5 * 60_000,
-  };
+export async function getPairingQrPayload(): Promise<QrPairingPayload | null> {
+  return fetchBackend<QrPairingPayload>("/pairing-qr", { method: "POST" });
 }
 
 export async function setSyncPaused(paused: boolean): Promise<void> {
@@ -159,7 +144,10 @@ export interface StagedFileResponse {
   sha256: string;
 }
 
-export async function sendFileToPeer(file: File): Promise<StagedFileResponse | null> {
+export async function sendFileToPeer(
+  file: File,
+  signal?: AbortSignal,
+): Promise<StagedFileResponse | null> {
   try {
     const params = new URLSearchParams({
       fileName: file.name,
@@ -172,12 +160,17 @@ export async function sendFileToPeer(file: File): Promise<StagedFileResponse | n
         "X-Flick-Client": "1",
       },
       body: file,
+      signal,
     });
     if (!res.ok) return null;
     return (await res.json()) as StagedFileResponse;
   } catch {
     return null;
   }
+}
+
+export async function cancelActiveTransfer(id: string): Promise<ActionResult> {
+  return postHistoryAction("/transfers/cancel", { id });
 }
 
 export interface ActionResult {

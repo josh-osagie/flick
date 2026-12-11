@@ -156,6 +156,8 @@ type AppState struct {
 	mu               sync.RWMutex
 	uploadMu         sync.Mutex
 	stagingMu        sync.Mutex
+	cancelMu         sync.Mutex
+	activeCancels    map[string]context.CancelFunc
 	historyPersistMu sync.Mutex
 	historyPath      string
 	stagedTransfers  map[string]*stagedTransfer
@@ -226,6 +228,7 @@ func NewAppState(lanIP string, lanPort int, configDir, saveDir string) (*AppStat
 		pairedPeer:        trustStore.PrimaryPeer(),
 		history:           persistedHistory,
 		stagedTransfers:   make(map[string]*stagedTransfer),
+		activeCancels:     make(map[string]context.CancelFunc),
 		echoGuard:         protocol.NewEchoGuard(protocol.EchoSuppressionTTL),
 		subscribers:       make(map[chan string]struct{}),
 		activeSockets:     make(map[*websocket.Conn]struct{}),
@@ -719,6 +722,7 @@ func (s *AppState) UIHandler() http.Handler {
 	mux.HandleFunc("POST /api/autostart", s.handleAPIAutoStart)
 	mux.HandleFunc("POST /api/send-text", s.handleAPISendText)
 	mux.HandleFunc("POST /api/send-file", s.handleAPISendFile)
+	mux.HandleFunc("POST /api/transfers/cancel", s.handleAPICancelTransfer)
 	mux.HandleFunc("POST /api/copy", s.handleAPICopy)
 	mux.HandleFunc("POST /api/open-file", s.handleAPIOpenFile)
 	mux.HandleFunc("POST /api/reveal", s.handleAPIReveal)
@@ -1769,6 +1773,7 @@ func (s *AppState) replayStagedOffers(directTx chan<- string, done <-chan struct
 }
 
 type downloadProgressWriter struct {
+	ctx        context.Context
 	dst        io.Writer
 	state      *AppState
 	transferID string
@@ -1781,6 +1786,11 @@ type downloadProgressWriter struct {
 }
 
 func (w *downloadProgressWriter) Write(p []byte) (int, error) {
+	if w.ctx != nil {
+		if err := w.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := w.dst.Write(p)
 	if n > 0 {
 		w.written += int64(n)
@@ -1871,7 +1881,15 @@ func (s *AppState) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Flick-FileName", transferCopy.FileName)
 	w.WriteHeader(http.StatusOK)
 
+	dlCtx, cancelDl := context.WithCancel(r.Context())
+	s.registerTransferCancel(transferCopy.ID, cancelDl)
+	defer func() {
+		s.unregisterTransferCancel(transferCopy.ID)
+		cancelDl()
+	}()
+
 	progress := &downloadProgressWriter{
+		ctx:        dlCtx,
 		dst:        w,
 		state:      s,
 		transferID: transferCopy.ID,
@@ -1890,6 +1908,10 @@ func (s *AppState) handleDownload(w http.ResponseWriter, r *http.Request) {
 			"err", err,
 		)
 		s.clearActiveTransfer(transferCopy.ID)
+		if errors.Is(err, context.Canceled) {
+			_ = file.Close()
+			_ = os.Remove(transferCopy.TempPath)
+		}
 		return
 	}
 	progress.emit(time.Now())
@@ -2110,6 +2132,94 @@ func (s *AppState) handleAPISendFile(w http.ResponseWriter, r *http.Request) {
 		SizeBytes: staged.SizeBytes,
 		SHA256:    staged.SHA256,
 	})
+}
+
+func (s *AppState) registerTransferCancel(id string, cancel context.CancelFunc) {
+	s.cancelMu.Lock()
+	if s.activeCancels == nil {
+		s.activeCancels = make(map[string]context.CancelFunc)
+	}
+	s.activeCancels[id] = cancel
+	s.cancelMu.Unlock()
+}
+
+func (s *AppState) unregisterTransferCancel(id string) {
+	s.cancelMu.Lock()
+	delete(s.activeCancels, id)
+	s.cancelMu.Unlock()
+}
+
+// CancelTransfer aborts a single active or staged outgoing transfer by ID
+// (or the currently active transfer when id is empty). Other queued transfers remain intact.
+func (s *AppState) CancelTransfer(id string) bool {
+	targetID := strings.TrimSpace(id)
+	if targetID == "" {
+		s.mu.RLock()
+		if s.activeTransfer != nil {
+			targetID = s.activeTransfer.ID
+		}
+		s.mu.RUnlock()
+	}
+	if targetID == "" {
+		return false
+	}
+
+	var cancelFn context.CancelFunc
+	s.cancelMu.Lock()
+	if fn, ok := s.activeCancels[targetID]; ok {
+		cancelFn = fn
+		delete(s.activeCancels, targetID)
+	}
+	s.cancelMu.Unlock()
+
+	var removedTempPath string
+	var hadStaged bool
+	s.stagingMu.Lock()
+	if tr, ok := s.stagedTransfers[targetID]; ok {
+		hadStaged = true
+		removedTempPath = tr.TempPath
+		delete(s.stagedTransfers, targetID)
+	}
+	s.stagingMu.Unlock()
+
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if removedTempPath != "" {
+		_ = os.Remove(removedTempPath)
+	}
+
+	s.mu.RLock()
+	wasActive := s.activeTransfer != nil && s.activeTransfer.ID == targetID
+	s.mu.RUnlock()
+
+	if wasActive {
+		s.clearActiveTransfer(targetID)
+	}
+
+	if cancelFn != nil || hadStaged || wasActive {
+		if raw, err := json.Marshal(protocol.ControlFrame{
+			Type:   "transfer_failed",
+			ID:     targetID,
+			Reason: "cancelled by sender",
+		}); err == nil {
+			s.BroadcastOutbound(string(raw))
+		}
+		s.logger("download").Info("cancelled active transfer", "transfer_id", targetID)
+		return true
+	}
+	return false
+}
+
+func (s *AppState) handleAPICancelTransfer(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+	}
+	s.CancelTransfer(body.ID)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *AppState) handleAPICopy(w http.ResponseWriter, r *http.Request) {

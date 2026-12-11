@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence } from "framer-motion";
 import { MAX_HISTORY_ITEMS, type TransferHistoryItem } from "@flick/protocol";
 import {
+  cancelActiveTransfer,
   clearTransferHistory,
   copyHistoryItem,
   getDesktopSnapshot,
@@ -36,6 +37,7 @@ export function App() {
   const [historyNotice, setHistoryNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const [activeTransfer, setActiveTransfer] = useState<ActiveTransfer | null>(null);
+  const stagingAbortRef = useRef<AbortController | null>(null);
   const [latestPillEvent, setLatestPillEvent] = useState<TransferHistoryItem | null>(null);
   const pillTimerRef = useRef<number | null>(null);
   const pillHoveredRef = useRef(false);
@@ -198,7 +200,16 @@ export function App() {
         totalBytes: file.size,
       });
 
-      const staged = await sendFileToPeer(file);
+      const abortController = new AbortController();
+      stagingAbortRef.current = abortController;
+      const staged = await sendFileToPeer(file, abortController.signal);
+      if (stagingAbortRef.current === abortController) {
+        stagingAbortRef.current = null;
+      }
+      if (abortController.signal.aborted) {
+        setActiveTransfer((cur) => (cur?.id === localId ? null : cur));
+        continue;
+      }
       if (!staged) {
         setActiveTransfer((cur) => (cur?.id === localId ? null : cur));
         showHistoryNotice(`Could not send ${file.name} — check file size (max 500 MB) and that flickd is running`);
@@ -225,6 +236,17 @@ export function App() {
         showHistoryNotice(`Queued ${staged.fileName} — open Flick on ${peerName} to start transfer`);
       }
     }
+  };
+
+  const handleCancelTransfer = async (id: string) => {
+    stagingAbortRef.current?.abort();
+    stagingAbortRef.current = null;
+    setActiveTransfer((cur) => (cur?.id === id ? null : cur));
+    setSnapshot((prev) =>
+      prev && prev.activeTransfer?.id === id ? { ...prev, activeTransfer: null } : prev,
+    );
+    await cancelActiveTransfer(id);
+    showHistoryNotice("Cancelled active transfer");
   };
 
   const handleCopy = async (item: TransferHistoryItem) => {
@@ -282,6 +304,8 @@ export function App() {
           latestEvent={latestPillEvent}
           paused={snapshot?.paused ?? false}
           onDismiss={dismissPill}
+          onTogglePause={() => void handleTogglePause()}
+          onCancelTransfer={(id) => void handleCancelTransfer(id)}
           onCopyItem={(item) => void handleCopy(item)}
           onOpenFile={(item) => void handleOpenFile(item)}
           onHoverChange={handlePillHoverChange}
@@ -319,6 +343,7 @@ export function App() {
           activeTransfer={effectiveActiveTransfer}
           latestPillEvent={latestPillEvent}
           onDismissPill={dismissPill}
+          onCancelTransfer={(id) => void handleCancelTransfer(id)}
           onPillHoverChange={handlePillHoverChange}
           onBackToLanding={() => navigate("landing")}
         />

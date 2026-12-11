@@ -1,4 +1,5 @@
 import { AnimatePresence, motion } from "framer-motion";
+import { Pause, Play, X } from "lucide-react";
 import { formatSpeed, getTransferQuip, springs } from "@flick/ui-kit";
 import type { TransferHistoryItem } from "@flick/protocol";
 import type { ActiveTransfer } from "../lib/bridge";
@@ -9,6 +10,8 @@ interface FloatingPillProps {
   latestEvent: TransferHistoryItem | null;
   paused: boolean;
   onDismiss: () => void;
+  onTogglePause?: () => void;
+  onCancelTransfer?: (id: string) => void;
   onCopyItem?: (item: TransferHistoryItem) => void;
   onOpenFile?: (item: TransferHistoryItem) => void;
   onHoverChange?: (hovered: boolean) => void;
@@ -19,6 +22,8 @@ export function FloatingPill({
   latestEvent,
   paused,
   onDismiss,
+  onTogglePause,
+  onCancelTransfer,
   onCopyItem,
   onOpenFile,
   onHoverChange,
@@ -66,6 +71,30 @@ export function FloatingPill({
                     {formatSpeed(activeTransfer.speedBytesPerSec)}
                   </span>
                 </div>
+              </div>
+              <div className="flex items-center gap-1 pl-1">
+                {onTogglePause && (
+                  <button
+                    type="button"
+                    onClick={onTogglePause}
+                    aria-label={paused ? "Resume sync" : "Pause sync"}
+                    title={paused ? "Resume sync" : "Pause sync"}
+                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-white/10 text-zinc-200 transition hover:bg-white/20 hover:text-white"
+                  >
+                    {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                  </button>
+                )}
+                {onCancelTransfer && (
+                  <button
+                    type="button"
+                    onClick={() => onCancelTransfer(activeTransfer.id)}
+                    aria-label="Cancel active transfer"
+                    title="Cancel transfer"
+                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-white/10 text-zinc-300 transition hover:border-red-400/40 hover:bg-red-500/20 hover:text-red-200"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
             </motion.div>
           )}

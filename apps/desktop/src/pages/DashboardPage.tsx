@@ -47,6 +47,7 @@ interface DashboardPageProps {
   activeTransfer: ActiveTransfer | null;
   latestPillEvent: TransferHistoryItem | null;
   onDismissPill: () => void;
+  onCancelTransfer: (id: string) => void;
   onPillHoverChange: (hovered: boolean) => void;
   onBackToLanding: () => void;
 }
@@ -78,6 +79,7 @@ export function DashboardPage({
   activeTransfer,
   latestPillEvent,
   onDismissPill,
+  onCancelTransfer,
   onPillHoverChange,
   onBackToLanding,
 }: DashboardPageProps) {
@@ -528,6 +530,8 @@ export function DashboardPage({
           latestEvent={latestPillEvent}
           paused={isPaused}
           onDismiss={onDismissPill}
+          onTogglePause={onTogglePause}
+          onCancelTransfer={onCancelTransfer}
           onCopyItem={onCopyItem}
           onOpenFile={onOpenFile}
           onHoverChange={onPillHoverChange}

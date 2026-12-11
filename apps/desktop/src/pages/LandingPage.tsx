@@ -18,7 +18,7 @@ type LandingPageProps =
       onOpenPairing: () => void;
     }
   | {
-      /** Static flick.dev build: download CTAs only. */
+      /** Static marketing site build: download CTAs only. */
       variant: "marketing";
       isAndroid: boolean;
       onOpenApkModal: () => void;

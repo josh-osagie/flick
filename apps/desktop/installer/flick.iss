@@ -3,6 +3,7 @@
 ;
 ; Preprocessor overrides:
 ;   /DAppVersion=0.1.0
+;   /DAppURL=https://your-domain.com
 ;   /DBinaryPath=..\backend\bin\flick.exe
 ;   /DOutputDir=..\backend\bin
 
@@ -18,9 +19,12 @@
   #define OutputDir "..\backend\bin"
 #endif
 
+#ifndef AppURL
+  #define AppURL "https://github.com/josh-osagie/flick"
+#endif
+
 #define AppName "Flick"
 #define AppPublisher "Flick"
-#define AppURL "https://flick.dev"
 #define AppExeName "flick.exe"
 ; Must match apps/desktop/backend/internal/instance/instance.go (LockName)
 #define AppMutexName "Local\Flick.Daemon.SingleInstance"

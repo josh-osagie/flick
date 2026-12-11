@@ -30,6 +30,7 @@ export function normalizeVersion(raw) {
 export function parseArgs(argv, env = process.env, rootDir = repoRoot) {
   let skipBinary = false;
   let version = env.FLICK_VERSION?.trim() || "";
+  let siteUrl = env.FLICK_SITE_URL?.trim() || "";
   let isccPath = env.ISCC_PATH?.trim() || "";
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -54,6 +55,15 @@ export function parseArgs(argv, env = process.env, rootDir = repoRoot) {
       i += 1;
     } else if (arg.startsWith("--iscc=")) {
       isccPath = arg.slice("--iscc=".length);
+    } else if (arg === "--site-url") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        throw new Error("Missing value for --site-url");
+      }
+      siteUrl = next;
+      i += 1;
+    } else if (arg.startsWith("--site-url=")) {
+      siteUrl = arg.slice("--site-url=".length);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -62,6 +72,7 @@ export function parseArgs(argv, env = process.env, rootDir = repoRoot) {
   return {
     skipBinary,
     version: normalizeVersion(version || readRootPackageVersion(rootDir)),
+    siteUrl: siteUrl ? siteUrl.replace(/\/+$/, "") : null,
     isccPath: isccPath || null,
   };
 }
@@ -142,16 +153,21 @@ function runCommand(command, args, cwd) {
 
 export function buildIsccArgs({
   version,
+  siteUrl = null,
   binaryPath = defaultBinaryPath,
   outputDir = backendBinDir,
   issPath = defaultIssPath,
 }) {
-  return [
+  const args = [
     `/DAppVersion=${version}`,
     `/DBinaryPath=${binaryPath}`,
     `/DOutputDir=${outputDir}`,
-    issPath,
   ];
+  if (siteUrl) {
+    args.push(`/DAppURL=${siteUrl}`);
+  }
+  args.push(issPath);
+  return args;
 }
 
 function main() {
@@ -176,6 +192,7 @@ function main() {
 
   const isccArgs = buildIsccArgs({
     version: options.version,
+    siteUrl: options.siteUrl,
     binaryPath: defaultBinaryPath,
     outputDir: backendBinDir,
     issPath: defaultIssPath,

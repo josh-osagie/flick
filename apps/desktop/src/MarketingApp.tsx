@@ -5,7 +5,7 @@ import { isAndroidBrowser } from "./lib/siteConfig";
 import { LandingPage } from "./pages/LandingPage";
 
 /**
- * Static flick.dev shell. Deliberately imports nothing from `lib/bridge` so the marketing
+ * Static marketing site shell. Deliberately imports nothing from `lib/bridge` so the marketing
  * bundle never talks to the loopback daemon; every path renders the landing page.
  */
 export function MarketingApp() {

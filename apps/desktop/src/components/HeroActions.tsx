@@ -42,7 +42,7 @@ export function LocalHeroActions({ onOpenDashboard, onOpenPairing }: LocalHeroAc
   );
 }
 
-/* ── Marketing (flick.dev) ────────────────────────────────────────── */
+/* ── Marketing site ────────────────────────────────────────────────── */
 
 export function GithubNavLink() {
   return (

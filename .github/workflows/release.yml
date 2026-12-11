@@ -182,6 +182,7 @@ jobs:
       - name: Build Flick-Setup.exe
         env:
           FLICK_VERSION: ${{ needs.verify.outputs.tag }}
+          FLICK_SITE_URL: ${{ vars.FLICK_SITE_URL }}
         run: pnpm build:installer
 
       - name: Upload Windows installer artifact

@@ -389,7 +389,7 @@ export default function App() {
     if (!autoSync || sessionStatus.status === "paused") {
       setFeedback({
         tone: "info",
-        text: "Auto-Sync is paused. Turn it back on to send copied text.",
+        text: "Clipboard Sync is paused. Turn it back on below to send.",
       });
       return;
     }
@@ -451,7 +451,7 @@ export default function App() {
     } catch {
       setFeedback({
         tone: "error",
-        text: "Couldn't update Auto-Sync right now.",
+        text: "Couldn't update Clipboard Sync right now.",
       });
     }
   };
@@ -580,7 +580,7 @@ export default function App() {
       } else {
         setFeedback({
           tone: "info",
-          text: "Auto-Sync is paused. Resume it to re-beam.",
+          text: "Clipboard Sync is paused. Resume it to re-beam.",
         });
       }
     } catch {
@@ -673,7 +673,7 @@ export default function App() {
       : effectiveStatus === "disconnected" && pairedPeer
         ? `Disconnected from ${pairedPeer.deviceName}. Tap Reconnect to resume.`
         : effectiveStatus === "paused"
-          ? "Auto-Sync is paused. Turn it back on below to send copied text."
+          ? "Clipboard Sync is paused. Turn it back on below to resume."
           : pairedPeer
             ? `Waiting for ${pairedPeer.deviceName} on your local Wi-Fi.`
             : "";
@@ -751,6 +751,20 @@ export default function App() {
                         {pairedPeer.deviceName}
                       </Text>
                     </View>
+
+                    {effectiveStatus !== "disconnected" && (
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.switchPcButton,
+                          pressed && styles.switchPcButtonPressed,
+                        ]}
+                        onPress={() => {
+                          void handleDisconnect();
+                        }}
+                      >
+                        <Text style={styles.switchPcLabel}>Disconnect</Text>
+                      </Pressable>
+                    )}
                   </View>
 
                   <View style={styles.actionBlock}>
@@ -810,14 +824,14 @@ export default function App() {
 
                 <View style={styles.divider} />
 
-                {/* Clean Horizontal Auto-Sync Row (No Nested Box-in-Box) */}
+                {/* Master Clipboard Sync Switch */}
                 <View style={styles.syncRow}>
                   <View style={styles.syncCopy}>
-                    <Text style={styles.syncTitle}>Auto-Sync</Text>
+                    <Text style={styles.syncTitle}>Clipboard Sync</Text>
                     <Text style={styles.syncSubtitle}>
                       {autoSync
-                        ? "Sync copied text automatically"
-                        : "Paused — turn on to resume"}
+                        ? `On — syncing with ${pairedPeer.deviceName}`
+                        : "Paused — tap to resume"}
                     </Text>
                   </View>
                   <Switch
@@ -832,12 +846,12 @@ export default function App() {
 
                 <View style={styles.divider} />
 
-                {/* Background Auto-Sync (WhatsApp & all apps) + Quick Settings Tile note */}
+                {/* Background Permission for Other Apps */}
                 <View style={styles.bgSyncRow}>
                   <View style={styles.syncCopy}>
                     <View style={styles.bgSyncTitleRow}>
                       <Text style={styles.syncTitle}>
-                        Background Auto-Sync
+                        Sync From Other Apps
                       </Text>
                       <View
                         style={[
@@ -855,14 +869,14 @@ export default function App() {
                               : styles.bgStatusPillTextOff,
                           ]}
                         >
-                          {bgAutoSyncEnabled ? "Active" : "Off"}
+                          {bgAutoSyncEnabled ? "On" : "Off"}
                         </Text>
                       </View>
                     </View>
                     <Text style={styles.syncSubtitle}>
                       {bgAutoSyncEnabled
-                        ? "Copies in WhatsApp & other apps sync silently. You can also use the “Flick Clipboard” Quick Settings Tile."
-                        : "Enable Accessibility Auto-Sync for WhatsApp & all apps, or add the “Flick Clipboard” Quick Settings Tile."}
+                        ? "Copies in WhatsApp, Chrome & other apps sync automatically."
+                        : "Allow Flick to detect copies in WhatsApp & other apps automatically."}
                     </Text>
                   </View>
 
@@ -882,7 +896,7 @@ export default function App() {
                         bgAutoSyncEnabled && styles.enableButtonLabelSecondary,
                       ]}
                     >
-                      {bgAutoSyncEnabled ? "Settings" : "Enable"}
+                      {bgAutoSyncEnabled ? "Manage" : "Allow"}
                     </Text>
                   </Pressable>
                 </View>
@@ -1052,7 +1066,7 @@ export default function App() {
             </View>
           )}
 
-          {/* Clean Footer Bar */}
+          {/* Device Management Footer */}
           {pairedPeer && (
             <View style={styles.footerBar}>
               <Text style={styles.footerDevice} numberOfLines={1}>
@@ -1060,32 +1074,6 @@ export default function App() {
               </Text>
 
               <View style={styles.footerActions}>
-                {effectiveStatus === "disconnected" ? (
-                  <Pressable
-                    style={({ pressed }) => [
-                      styles.switchPcButton,
-                      pressed && styles.switchPcButtonPressed,
-                    ]}
-                    onPress={() => {
-                      void handleReconnect();
-                    }}
-                  >
-                    <Text style={styles.switchPcLabel}>Reconnect</Text>
-                  </Pressable>
-                ) : (
-                  <Pressable
-                    style={({ pressed }) => [
-                      styles.switchPcButton,
-                      pressed && styles.switchPcButtonPressed,
-                    ]}
-                    onPress={() => {
-                      void handleDisconnect();
-                    }}
-                  >
-                    <Text style={styles.switchPcLabel}>Disconnect</Text>
-                  </Pressable>
-                )}
-
                 <Pressable
                   style={({ pressed }) => [
                     styles.switchPcButton,
@@ -1093,7 +1081,7 @@ export default function App() {
                   ]}
                   onPress={handleOpenScanner}
                 >
-                  <Text style={styles.switchPcLabel}>Switch PC</Text>
+                  <Text style={styles.switchPcLabel}>Pair New PC</Text>
                 </Pressable>
 
                 <Pressable
@@ -1105,7 +1093,7 @@ export default function App() {
                     void handleUnpair();
                   }}
                 >
-                  <Text style={styles.unpairLabel}>Unpair</Text>
+                  <Text style={styles.unpairLabel}>Forget PC</Text>
                 </Pressable>
               </View>
             </View>

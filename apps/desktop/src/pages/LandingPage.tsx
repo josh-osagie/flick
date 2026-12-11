@@ -1,17 +1,49 @@
 import { ArrowRight } from "lucide-react";
 import { BoltDoodle } from "../components/Doodles";
+import {
+  DashboardNavButton,
+  DownloadHeroActions,
+  GithubNavLink,
+  LocalHeroActions,
+} from "../components/HeroActions";
 import { HeroSection } from "../components/HeroSection";
 import { ScrollStoryBand } from "../components/ScrollStoryBand";
+import { GITHUB_REPO_URL } from "../lib/siteConfig";
 
-interface LandingPageProps {
-  onOpenDashboard: () => void;
-  onOpenPairing: () => void;
-}
+type LandingPageProps =
+  | {
+      /** Local dev / embedded flick.exe: daemon is reachable, show dashboard + pairing. */
+      variant: "local";
+      onOpenDashboard: () => void;
+      onOpenPairing: () => void;
+    }
+  | {
+      /** Static flick.dev build: download CTAs only. */
+      variant: "marketing";
+      isAndroid: boolean;
+      onOpenApkModal: () => void;
+    };
 
-export function LandingPage({ onOpenDashboard, onOpenPairing }: LandingPageProps) {
+export function LandingPage(props: LandingPageProps) {
+  const isLocal = props.variant === "local";
+
   return (
     <div className="min-h-screen bg-[#141416]">
-      <HeroSection onOpenDashboard={onOpenDashboard} onOpenPairing={onOpenPairing} />
+      <HeroSection
+        navAction={
+          isLocal ? <DashboardNavButton onOpenDashboard={props.onOpenDashboard} /> : <GithubNavLink />
+        }
+        actions={
+          isLocal ? (
+            <LocalHeroActions
+              onOpenDashboard={props.onOpenDashboard}
+              onOpenPairing={props.onOpenPairing}
+            />
+          ) : (
+            <DownloadHeroActions isAndroid={props.isAndroid} onOpenApkModal={props.onOpenApkModal} />
+          )
+        }
+      />
 
       <div id="how-it-works" className="scroll-mt-4">
         <ScrollStoryBand />
@@ -29,14 +61,26 @@ export function LandingPage({ onOpenDashboard, onOpenPairing }: LandingPageProps
             <span>Local LAN only · No account</span>
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenDashboard}
-            className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-zinc-200 transition hover:text-white"
-          >
-            <span>Open Dashboard</span>
-            <ArrowRight className="h-3.5 w-3.5 text-[#A78BFA]" />
-          </button>
+          {isLocal ? (
+            <button
+              type="button"
+              onClick={props.onOpenDashboard}
+              className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-zinc-200 transition hover:text-white"
+            >
+              <span>Open Dashboard</span>
+              <ArrowRight className="h-3.5 w-3.5 text-[#A78BFA]" />
+            </button>
+          ) : (
+            <a
+              href={`${GITHUB_REPO_URL}/releases`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200 transition hover:text-white"
+            >
+              <span>All releases</span>
+              <ArrowRight className="h-3.5 w-3.5 text-[#A78BFA]" />
+            </a>
+          )}
         </div>
       </footer>
     </div>

@@ -266,6 +266,7 @@ export function App() {
     <div className="relative min-h-screen">
       {route === "landing" ? (
         <LandingPage
+          variant="local"
           onOpenDashboard={() => navigate("dashboard")}
           onOpenPairing={() => setShowPairing(true)}
         />

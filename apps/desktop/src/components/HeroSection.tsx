@@ -1,14 +1,16 @@
+import type { ReactNode } from "react";
 import { motion } from "framer-motion";
-import { ArrowRight, QrCode } from "lucide-react";
 import { BoltDoodle } from "./Doodles";
 import { HorizonIllustration } from "./HorizonIllustration";
 
 interface HeroSectionProps {
-  onOpenDashboard: () => void;
-  onOpenPairing: () => void;
+  /** Right-aligned action in the top navigation. */
+  navAction: ReactNode;
+  /** Primary hero call-to-action row. */
+  actions: ReactNode;
 }
 
-export function HeroSection({ onOpenDashboard, onOpenPairing }: HeroSectionProps) {
+export function HeroSection({ navAction, actions }: HeroSectionProps) {
   return (
     <section className="violet-hero-bg relative flex min-h-[88vh] flex-col justify-between overflow-hidden text-white">
       {/* Minimal Top Navigation — no device state or telemetry */}
@@ -34,14 +36,7 @@ export function HeroSection({ onOpenDashboard, onOpenPairing }: HeroSectionProps
           >
             How it works
           </a>
-          <button
-            type="button"
-            onClick={onOpenDashboard}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/25 bg-white/10 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-white/20 active:scale-[0.98]"
-          >
-            <span>Open Dashboard</span>
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
+          {navAction}
         </nav>
       </header>
 
@@ -84,23 +79,7 @@ export function HeroSection({ onOpenDashboard, onOpenPairing }: HeroSectionProps
           transition={{ delay: 0.15, duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
           className="mt-9 flex flex-wrap items-center justify-center gap-3"
         >
-          <button
-            type="button"
-            onClick={onOpenDashboard}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-full bg-white px-6 py-2.5 text-sm font-semibold text-[#141416] shadow-[0_10px_28px_rgba(20,20,22,0.18)] transition hover:-translate-y-0.5 hover:bg-violet-50 active:translate-y-0"
-          >
-            <span>Open Dashboard</span>
-            <ArrowRight className="h-4 w-4 text-[#7C3AED]" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenPairing}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-white/35 bg-white/5 px-5 py-2.5 text-sm font-medium text-white transition hover:-translate-y-0.5 hover:border-white/65 hover:bg-white/15 active:translate-y-0"
-          >
-            <QrCode className="h-4 w-4" />
-            <span>Pair Android</span>
-          </button>
+          {actions}
         </motion.div>
 
         {/* Quiet Metadata */}

@@ -20,9 +20,9 @@ Copy text or a screenshot on one device, and press `Ctrl+V` on the other. Beam f
 
 ## Why Flick?
 
-Moving links, OTP codes, screenshots, and large files between an Android phone and a Windows PC usually means messaging yourself in a chat app, waiting on cloud uploads, or hunting for a USB cable.
+Apple ships this experience built-in between Mac and iPhone (Universal Clipboard + AirDrop), but Windows and Android have no universal built-in equivalent. Existing Windows/Android alternatives typically require Microsoft or Google accounts, restrict clipboard sync to select OEM phones, route data through cloud servers, or split clipboard and file transfers across clunky separate tools.
 
-Flick solves this directly over your local Wi-Fi:
+Flick brings that seamless local workflow to any Android phone and Windows PC directly over Wi-Fi:
 
 - **Zero cloud, zero accounts:** Every byte stays on your LAN.
 - **Instant clipboard sync:** Text and screenshots (`<= 2 MB`) beam over a persistent WebSocket Control Lane and load straight into the receiving clipboard (`PNG` + `CF_DIB` on Windows, `MediaStore` + `ClipboardManager` on Android).

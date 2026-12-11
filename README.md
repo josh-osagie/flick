@@ -8,13 +8,9 @@ Copy text or a screenshot on one device, and press `Ctrl+V` on the other. Beam f
 
 ## Visual Preview
 
-<!-- Drop real screenshots or GIFs into docs/assets/ to replace these placeholders -->
-
-| Desktop Companion (Windows) | Android App & Quick Actions |
+| Desktop Landing | Live Dashboard & Drop-Zone |
 | --- | --- |
-| ![Desktop live session and drop-zone](docs/assets/desktop-session.png) | ![Android paired view and selection toolbar](docs/assets/mobile-session.png) |
-
-> **Demo GIF placeholder:** `![Bidirectional clipboard and file beam demo](docs/assets/flick-demo.gif)`
+| ![Flick desktop landing page](docs/assets/desktop-hero.png) | ![Flick desktop live dashboard and drop-zone](docs/assets/desktop-session.png) |
 
 ---
 

@@ -92,6 +92,9 @@ type AppState struct {
 	subMu       sync.Mutex
 	subscribers map[chan string]struct{}
 
+	socketMu      sync.Mutex
+	activeSockets map[*websocket.Conn]struct{}
+
 	uiSubMu       sync.Mutex
 	uiSubscribers map[chan []byte]struct{}
 }
@@ -143,6 +146,7 @@ func NewAppState(lanIP string, lanPort int, configDir, saveDir string) (*AppStat
 		stagedTransfers:   make(map[string]*stagedTransfer),
 		echoGuard:         protocol.NewEchoGuard(protocol.EchoSuppressionTTL),
 		subscribers:       make(map[chan string]struct{}),
+		activeSockets:     make(map[*websocket.Conn]struct{}),
 		uiSubscribers:     make(map[chan []byte]struct{}),
 	}, nil
 }
@@ -186,8 +190,12 @@ func (s *AppState) Snapshot() protocol.DesktopSnapshot {
 		v := *s.latencyMs
 		latencyCopy = &v
 	}
-	historyCopy := make([]protocol.TransferHistoryItem, len(s.history))
-	copy(historyCopy, s.history)
+	historyLen := len(s.history)
+	if historyLen > protocol.MaxHistoryItems {
+		historyLen = protocol.MaxHistoryItems
+	}
+	historyCopy := make([]protocol.TransferHistoryItem, historyLen)
+	copy(historyCopy, s.history[:historyLen])
 	var activeCopy *protocol.ActiveTransfer
 	if s.activeTransfer != nil {
 		t := *s.activeTransfer
@@ -296,6 +304,58 @@ func (s *AppState) notifyUI() {
 	s.uiSubMu.Unlock()
 }
 
+func (s *AppState) registerSocket(conn *websocket.Conn) {
+	s.socketMu.Lock()
+	if s.activeSockets == nil {
+		s.activeSockets = make(map[*websocket.Conn]struct{})
+	}
+	s.activeSockets[conn] = struct{}{}
+	s.socketMu.Unlock()
+}
+
+func (s *AppState) unregisterSocket(conn *websocket.Conn) {
+	s.socketMu.Lock()
+	delete(s.activeSockets, conn)
+	s.socketMu.Unlock()
+}
+
+// Unpair revokes all trusted peer certificates, closes active Control Lane sockets,
+// and resets the pairing/connection state back to unpaired.
+func (s *AppState) Unpair() error {
+	if s.TrustStore != nil {
+		if err := s.TrustStore.ClearPeers(); err != nil {
+			return fmt.Errorf("failed to clear peer trust store: %w", err)
+		}
+	}
+
+	s.socketMu.Lock()
+	sockets := make([]*websocket.Conn, 0, len(s.activeSockets))
+	for conn := range s.activeSockets {
+		sockets = append(sockets, conn)
+	}
+	s.socketMu.Unlock()
+
+	for _, conn := range sockets {
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "peer unpaired"),
+			time.Now().Add(500*time.Millisecond),
+		)
+		_ = conn.Close()
+	}
+
+	s.mu.Lock()
+	s.pairedPeer = nil
+	s.latencyMs = nil
+	s.activeTransfer = nil
+	s.paused = false
+	s.mu.Unlock()
+
+	s.logger("pairing").Info("peer unpaired")
+	s.notifyUI()
+	return nil
+}
+
 func (s *AppState) SetPaused(paused bool) {
 	s.mu.Lock()
 	s.paused = paused
@@ -393,6 +453,9 @@ func (s *AppState) LatencyMs() (int64, bool) {
 func (s *AppState) prependHistory(item protocol.TransferHistoryItem) {
 	s.mu.Lock()
 	s.history = append([]protocol.TransferHistoryItem{item}, s.history...)
+	if len(s.history) > protocol.MaxHistoryItems {
+		s.history = s.history[:protocol.MaxHistoryItems]
+	}
 	s.mu.Unlock()
 	s.notifyUI()
 }
@@ -514,6 +577,7 @@ func (s *AppState) UIHandler() http.Handler {
 	mux.HandleFunc("GET /api/snapshot", s.handleAPISnapshot)
 	mux.HandleFunc("GET /api/events", s.handleAPIEvents)
 	mux.HandleFunc("POST /api/pairing-qr", s.handleAPIPairingQR)
+	mux.HandleFunc("POST /api/unpair", s.handleAPIUnpair)
 	mux.HandleFunc("POST /api/pause", s.handleAPIPause)
 	mux.HandleFunc("POST /api/send-text", s.handleAPISendText)
 	mux.HandleFunc("POST /api/send-file", s.handleAPISendFile)
@@ -695,6 +759,8 @@ func (s *AppState) handleWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *AppState) serveControlSocket(conn *websocket.Conn, peer protocol.PairedPeer) {
 	connectedAt := time.Now()
+	s.registerSocket(conn)
+	defer s.unregisterSocket(conn)
 	defer conn.Close()
 	conn.SetReadLimit(protocol.MaxControlFrameBytes)
 
@@ -704,6 +770,9 @@ func (s *AppState) serveControlSocket(conn *websocket.Conn, peer protocol.Paired
 		if s.activeConns.Add(-1) == 0 {
 			s.mu.Lock()
 			s.latencyMs = nil
+			if s.activeTransfer != nil && s.activeTransfer.Direction == "outgoing" {
+				s.activeTransfer = nil
+			}
 			s.mu.Unlock()
 		}
 		s.notifyUI()
@@ -717,6 +786,9 @@ func (s *AppState) serveControlSocket(conn *websocket.Conn, peer protocol.Paired
 	directTx := make(chan string, 32)
 	outboundRx := s.subscribeOutbound()
 	defer s.unsubscribeOutbound(outboundRx)
+
+	// Replay any pending outgoing file offers staged while the phone was disconnected.
+	s.replayStagedOffers(directTx, done)
 
 	// Single writer goroutine (gorilla/websocket does not allow concurrent writes).
 	writerDone := make(chan struct{})
@@ -1444,17 +1516,58 @@ func (s *AppState) stageOutgoingFile(src io.Reader, rawFileName, rawMimeType str
 	s.stagedTransfers[transfer.ID] = transfer
 	s.stagingMu.Unlock()
 
+	hasPeer := s.activeConns.Load() > 0
+	label := fmt.Sprintf("beaming %s…", transfer.FileName)
+	staleTimeout := 12 * time.Second
+	if !hasPeer {
+		label = fmt.Sprintf("queued %s (open Flick on phone)…", transfer.FileName)
+		staleTimeout = 5 * time.Second
+	}
+
 	s.setActiveTransfer(&protocol.ActiveTransfer{
 		ID:               transfer.ID,
 		Direction:        "outgoing",
-		Label:            fmt.Sprintf("beaming %s…", transfer.FileName),
+		Label:            label,
 		Progress:         0,
 		SpeedBytesPerSec: 0,
 		BytesTransferred: 0,
 		TotalBytes:       transfer.SizeBytes,
 	})
 
-	offer := protocol.ControlFrame{
+	// Never leave the beaming pill stuck at 0% if no peer starts downloading.
+	go func(id string, wait time.Duration) {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		<-timer.C
+		s.mu.Lock()
+		shouldClear := s.activeTransfer != nil && s.activeTransfer.ID == id && s.activeTransfer.BytesTransferred == 0
+		if shouldClear {
+			s.activeTransfer = nil
+		}
+		s.mu.Unlock()
+		if shouldClear {
+			s.notifyUI()
+		}
+	}(transfer.ID, staleTimeout)
+
+	offer := s.buildFileOfferFrame(transfer)
+	if raw, err := json.Marshal(offer); err == nil {
+		s.BroadcastOutbound(string(raw))
+	}
+
+	s.logger("download").Info("staged outgoing file",
+		"transfer_id", transfer.ID,
+		"file", transfer.FileName,
+		"mime_type", transfer.MimeType,
+		"size_bytes", transfer.SizeBytes,
+		"peer_connected", hasPeer,
+	)
+
+	return transfer, nil
+}
+
+func (s *AppState) buildFileOfferFrame(transfer *stagedTransfer) protocol.ControlFrame {
+	return protocol.ControlFrame{
 		Type:                "file_offer",
 		ID:                  transfer.ID,
 		OriginDeviceID:      s.DeviceID,
@@ -1465,18 +1578,31 @@ func (s *AppState) stageOutgoingFile(src io.Reader, rawFileName, rawMimeType str
 		AutoCopyToClipboard: transfer.AutoCopyToClipboard,
 		TimestampMs:         protocol.NowMs(),
 	}
-	if raw, err := json.Marshal(offer); err == nil {
-		s.BroadcastOutbound(string(raw))
+}
+
+func (s *AppState) replayStagedOffers(directTx chan<- string, done <-chan struct{}) {
+	now := time.Now()
+	s.stagingMu.Lock()
+	s.pruneStagedTransfersLocked(now)
+	pending := make([]*stagedTransfer, 0, len(s.stagedTransfers))
+	for _, tr := range s.stagedTransfers {
+		cp := *tr
+		pending = append(pending, &cp)
 	}
+	s.stagingMu.Unlock()
 
-	s.logger("download").Info("staged outgoing file",
-		"transfer_id", transfer.ID,
-		"file", transfer.FileName,
-		"mime_type", transfer.MimeType,
-		"size_bytes", transfer.SizeBytes,
-	)
-
-	return transfer, nil
+	for _, tr := range pending {
+		raw, err := json.Marshal(s.buildFileOfferFrame(tr))
+		if err != nil {
+			continue
+		}
+		select {
+		case directTx <- string(raw):
+		case <-done:
+			return
+		default:
+		}
+	}
 }
 
 type downloadProgressWriter struct {
@@ -1735,6 +1861,14 @@ func (s *AppState) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *AppState) handleAPIPairingQR(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.CreatePairingQR())
+}
+
+func (s *AppState) handleAPIUnpair(w http.ResponseWriter, _ *http.Request) {
+	if err := s.Unpair(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "failed to unpair peer"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *AppState) handleAPIPause(w http.ResponseWriter, r *http.Request) {

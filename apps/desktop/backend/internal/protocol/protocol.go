@@ -18,7 +18,8 @@ const (
 	MaxInlineImageBytes  = InlineImageMaxBytes
 	MaxControlFrameBytes = 4 * 1024 * 1024   // 4 MB (accommodates base64 of 2 MB image + JSON overhead)
 	MaxFileBytes         = 500 * 1024 * 1024 // 500 MB
-	EchoSuppressionTTL  = 3 * time.Second
+	MaxHistoryItems      = 20
+	EchoSuppressionTTL   = 3 * time.Second
 	PairingTokenTTLMs   = 5 * 60 * 1000 // 5 minutes
 )
 

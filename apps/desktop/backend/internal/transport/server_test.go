@@ -1527,3 +1527,139 @@ func TestOutgoingFileStreamingDownloadAndCompletion(t *testing.T) {
 		t.Fatalf("expected 413 Request Entity Too Large, got %d", tooBigResp.StatusCode)
 	}
 }
+
+func TestUnpairRevokesTrustAndClosesControlSocket(t *testing.T) {
+	serverConfigDir := t.TempDir()
+	saveDir := t.TempDir()
+	phoneDir := t.TempDir()
+
+	state, err := NewAppState("127.0.0.1", 0, serverConfigDir, saveDir)
+	if err != nil {
+		t.Fatalf("NewAppState failed: %v", err)
+	}
+	state.PingInitialWait = 10 * time.Second
+	state.PingInterval = 10 * time.Second
+
+	serverTLSCfg, err := crypto.BuildServerTLSConfig(state.Identity, state.TrustStore)
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig failed: %v", err)
+	}
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	tlsLn := tls.NewListener(rawLn, serverTLSCfg)
+	srv := &http.Server{Handler: state.LANHandler()}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	uiSrv := httptest.NewServer(state.UIHandler())
+	defer uiSrv.Close()
+
+	addr := rawLn.Addr().String()
+	baseURL := "https://" + addr
+
+	phoneID, err := crypto.LoadOrCreateIdentity(phoneDir, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("phone identity failed: %v", err)
+	}
+
+	// 1. Pair the phone via POST /pair so paired_peers.json and pairedPeer are populated.
+	qr := state.CreatePairingQR()
+	anonClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: buildPinnedClientTLSConfig(state.CertFingerprint, nil),
+		},
+		Timeout: 3 * time.Second,
+	}
+	pairBody, _ := json.Marshal(protocol.PairRequest{
+		PairingToken: qr.PairingToken,
+		DeviceID:     "and-pixel9",
+		DeviceName:   "Pixel 9 Pro",
+		Platform:     "android",
+		CertPEM:      phoneID.CertPEM,
+	})
+	pairResp, err := anonClient.Post(baseURL+"/pair", "application/json", bytes.NewReader(pairBody))
+	if err != nil {
+		t.Fatalf("POST /pair failed: %v", err)
+	}
+	pairResp.Body.Close()
+	if pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /pair, got %d", pairResp.StatusCode)
+	}
+
+	// 2. Connect on /ws and verify snapshot reports status="connected".
+	dialer := websocket.Dialer{
+		TLSClientConfig:  buildPinnedClientTLSConfig(state.CertFingerprint, phoneID),
+		HandshakeTimeout: 3 * time.Second,
+	}
+	wsConn, _, err := dialer.Dial("wss://"+addr+"/ws", nil)
+	if err != nil {
+		t.Fatalf("paired mTLS WebSocket dial failed: %v", err)
+	}
+	defer wsConn.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		snap := state.Snapshot()
+		if snap.Connection.Status == "connected" && snap.Connection.Peer != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected snapshot status=connected with non-nil peer, got %+v", snap.Connection)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3. POST /api/unpair returns 204, closes live /ws, clears paired_peers.json, resets snapshot.
+	unpairResp, err := http.Post(uiSrv.URL+"/api/unpair", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/unpair failed: %v", err)
+	}
+	unpairResp.Body.Close()
+	if unpairResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 from /api/unpair, got %d", unpairResp.StatusCode)
+	}
+
+	// Live /ws must be closed promptly by the server.
+	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := wsConn.ReadMessage(); err == nil {
+		t.Fatalf("expected live /ws to close after unpair, but ReadMessage succeeded")
+	}
+
+	// paired_peers.json must be empty.
+	rawPeers, err := os.ReadFile(filepath.Join(serverConfigDir, "paired_peers.json"))
+	if err != nil {
+		t.Fatalf("failed to read paired_peers.json: %v", err)
+	}
+	var storedPeers []crypto.StoredPeer
+	if err := json.Unmarshal(rawPeers, &storedPeers); err != nil {
+		t.Fatalf("failed to decode paired_peers.json: %v", err)
+	}
+	if len(storedPeers) != 0 {
+		t.Fatalf("expected paired_peers.json to be empty after unpair, got %d entries", len(storedPeers))
+	}
+
+	// Snapshot must report status="unpaired" with Peer == nil.
+	snapAfter := state.Snapshot()
+	if snapAfter.Connection.Status != "unpaired" {
+		t.Fatalf("expected snapshot status=unpaired after unpair, got %q", snapAfter.Connection.Status)
+	}
+	if snapAfter.Connection.Peer != nil {
+		t.Fatalf("expected snapshot peer=nil after unpair, got %+v", snapAfter.Connection.Peer)
+	}
+	if snapAfter.Paused {
+		t.Fatalf("expected snapshot paused=false after unpair")
+	}
+
+	// 4. Subsequent /ws dial with the old client cert must fail the TLS handshake.
+	redialConn, redialResp, redialErr := dialer.Dial("wss://"+addr+"/ws", nil)
+	if redialErr == nil {
+		redialConn.Close()
+		t.Fatalf("expected TLS handshake failure when redialing with revoked client cert")
+	}
+	if redialResp != nil {
+		redialResp.Body.Close()
+		t.Fatalf("expected TLS handshake error (nil HTTP response), got HTTP %d", redialResp.StatusCode)
+	}
+}

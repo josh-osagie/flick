@@ -356,12 +356,54 @@ func (s *PeerTrustStore) UpsertPeer(peer protocol.PairedPeer, certPEM string) er
 		})
 	}
 
-	data, err := json.MarshalIndent(s.peers, "", "  ")
+	return s.persistLocked()
+}
+
+// ClearPeers revokes all paired peers and atomically persists an empty paired_peers.json.
+func (s *PeerTrustStore) ClearPeers() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.peers = make([]StoredPeer, 0)
+	return s.persistLocked()
+}
+
+// RemovePeer revokes a single paired peer by deviceID and atomically persists paired_peers.json.
+func (s *PeerTrustStore) RemovePeer(deviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	filtered := make([]StoredPeer, 0, len(s.peers))
+	for _, entry := range s.peers {
+		if entry.Peer.DeviceID != deviceID {
+			filtered = append(filtered, entry)
+		}
+	}
+	s.peers = filtered
+	return s.persistLocked()
+}
+
+func (s *PeerTrustStore) persistLocked() error {
+	peersToSave := s.peers
+	if peersToSave == nil {
+		peersToSave = make([]StoredPeer, 0)
+	}
+	data, err := json.MarshalIndent(peersToSave, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to serialize paired peers: %w", err)
 	}
-	if err := os.WriteFile(s.filePath, data, 0o600); err != nil {
-		return fmt.Errorf("failed to write paired_peers.json: %w", err)
+
+	dir := filepath.Dir(s.filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("failed to create trust store dir: %w", err)
+	}
+	tmpPath := s.filePath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return fmt.Errorf("failed to write paired_peers.json temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, s.filePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to replace paired_peers.json: %w", err)
 	}
 	return nil
 }

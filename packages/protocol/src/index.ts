@@ -6,6 +6,7 @@ export const DEFAULT_LAN_PORT = 41731 as const;
 export const INLINE_IMAGE_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MAX_INLINE_IMAGE_BYTES = INLINE_IMAGE_MAX_BYTES;
 export const MAX_FILE_BYTES = 500 * 1024 * 1024; // 500 MB
+export const MAX_HISTORY_ITEMS = 20;
 export const ECHO_SUPPRESSION_TTL_MS = 3_000;
 export const PAIRING_TOKEN_TTL_MS = 5 * 60 * 1000; // 5 minutes
 

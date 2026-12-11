@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"flick/backend/internal/crypto"
 	"flick/backend/internal/discovery"
+	"flick/backend/internal/instance"
 	"flick/backend/internal/logging"
 	"flick/backend/internal/protocol"
 	"flick/backend/internal/transport"
@@ -48,6 +50,34 @@ func main() {
 	discLog := logger.With("component", "discovery")
 	clipLog := logger.With("component", "clipboard")
 
+	opts, err := parseLaunchOptions(os.Args[1:])
+	if err != nil {
+		appLog.Error("invalid launch flags", "args", os.Args[1:], "err", err)
+		_ = closeLogs()
+		os.Exit(2)
+	}
+
+	lanAddr := fmt.Sprintf("0.0.0.0:%d", protocol.DefaultLANPort)
+	uiAddr := fmt.Sprintf("127.0.0.1:%d", protocol.DefaultUIPort)
+	udpAddr := fmt.Sprintf("0.0.0.0:%d", discovery.DefaultUDPPort)
+	uiURL := tray.ResolveDashboardURL(uiAddr, webui.HasEmbeddedUI())
+
+	lock, err := instance.Acquire(instance.LockName)
+	if err != nil {
+		appLog.Warn("single-instance lock unavailable, continuing", "err", err)
+	} else {
+		defer lock.Release()
+		if lock.AlreadyRunning() {
+			if !opts.Background {
+				if err := tray.OpenDashboard(uiURL); err != nil {
+					appLog.Warn("failed to open existing Flick dashboard", "url", uiURL, "err", err)
+				}
+			}
+			appLog.Info("flick is already running; handing off to existing instance", "url", uiURL, "background", opts.Background)
+			return
+		}
+	}
+
 	state, err := transport.NewAppState(lanIP, protocol.DefaultLANPort, configDir, saveDir)
 	if err != nil {
 		appLog.Error("failed to initialize state", "err", err)
@@ -61,10 +91,6 @@ func main() {
 	defer stop()
 	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
-
-	lanAddr := fmt.Sprintf("0.0.0.0:%d", protocol.DefaultLANPort)
-	uiAddr := fmt.Sprintf("127.0.0.1:%d", protocol.DefaultUIPort)
-	udpAddr := fmt.Sprintf("0.0.0.0:%d", discovery.DefaultUDPPort)
 
 	appLog.Info("starting flickd",
 		"device", state.DeviceName,
@@ -125,12 +151,11 @@ func main() {
 			clipLog.Warn("clipboard watcher stopped", "err", err)
 		}
 	}()
+	var trayDone chan struct{}
 	if os.Getenv("FLICK_DISABLE_TRAY") != "1" {
-		uiURL := tray.DefaultUIURL()
-		if strings.TrimSpace(os.Getenv("FLICK_UI_URL")) == "" && webui.HasEmbeddedUI() {
-			uiURL = fmt.Sprintf("http://%s/dashboard", uiAddr)
-		}
+		trayDone = make(chan struct{})
 		go func() {
+			defer close(trayDone)
 			err := tray.Run(ctx, tray.Config{
 				Tooltip: tray.DefaultTooltip,
 				UIURL:   uiURL,
@@ -157,15 +182,38 @@ func main() {
 		}()
 	}
 
+	if shouldOpenDashboardOnLaunch(opts, webui.HasEmbeddedUI()) {
+		go func() {
+			if !waitForServerReady(ctx, uiAddr, 3*time.Second) {
+				return
+			}
+			if err := tray.OpenDashboard(uiURL); err != nil {
+				appLog.Warn("failed to open Flick dashboard on launch", "url", uiURL, "err", err)
+			}
+		}()
+	}
+
+	exitCode := 0
 	select {
 	case <-ctx.Done():
 		appLog.Info("shutting down cleanly")
 	case err := <-errCh:
 		if err != nil {
 			appLog.Error("server exited with error", "err", err)
-			_ = closeLogs()
-			os.Exit(1)
+			exitCode = 1
+			cancel()
 		}
+	}
+
+	if trayDone != nil {
+		select {
+		case <-trayDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if exitCode != 0 {
+		_ = closeLogs()
+		os.Exit(exitCode)
 	}
 }
 

@@ -19,7 +19,7 @@ const (
 
 func formatAutoStartCommand(exePath string) string {
 	cleaned := filepath.Clean(strings.TrimSpace(exePath))
-	return `"` + cleaned + `"`
+	return `"` + cleaned + `" --` + BackgroundFlag
 }
 
 // IsAutoStartEnabled reports whether Flick is registered in HKCU\...\Run.
@@ -28,7 +28,8 @@ func IsAutoStartEnabled() bool {
 }
 
 // SetAutoStartEnabled adds or removes Flick from HKCU\...\Run using the current
-// executable path.
+// executable path and the --background flag, so login starts stay silent.
+// HKCU needs no administrator privileges.
 func SetAutoStartEnabled(enabled bool) error {
 	exePath, err := os.Executable()
 	if err != nil {

@@ -12,7 +12,7 @@ import (
 
 func TestFormatAutoStartCommand(t *testing.T) {
 	got := formatAutoStartCommand(`C:\Program Files\Flick\flickd.exe`)
-	want := `"C:\Program Files\Flick\flickd.exe"`
+	want := `"C:\Program Files\Flick\flickd.exe" --background`
 	if got != want {
 		t.Fatalf("expected %q, got %q", want, got)
 	}
@@ -45,8 +45,8 @@ func TestAutoStartRegistryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read test value failed: %v", err)
 	}
-	if val != `"`+exe+`"` {
-		t.Fatalf("expected quoted exe %q, got %q", `"`+exe+`"`, val)
+	if want := `"` + exe + `" --background`; val != want {
+		t.Fatalf("expected autostart command %q, got %q", want, val)
 	}
 
 	if err := setAutoStartEnabledInKey(registry.CURRENT_USER, testKeyPath, "FlickTest", exe, false); err != nil {

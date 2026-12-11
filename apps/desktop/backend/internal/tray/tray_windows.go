@@ -158,7 +158,7 @@ var (
 func OpenDashboard(rawURL string) error {
 	target := strings.TrimSpace(rawURL)
 	if target == "" {
-		target = DefaultUIURL()
+		return fmt.Errorf("dashboard URL is required")
 	}
 	parsed, err := url.Parse(target)
 	if err != nil {
@@ -316,11 +316,11 @@ func showTrayMenu(hwnd uintptr, inst *trayInstance) {
 		autoStartFlags = mfString | mfChecked
 	}
 
-	appendMenuItem(hMenu, mfString, menuIDOpen, "Open Flick\tCtrl+Shift+Space")
+	appendMenuItem(hMenu, mfString, menuIDOpen, "Open Dashboard\tCtrl+Shift+Space")
 	appendMenuItem(hMenu, mfString, menuIDTogglePause, pauseLabel)
 	appendMenuItem(hMenu, autoStartFlags, menuIDToggleAutoStart, "Start with Windows")
 	appendMenuItem(hMenu, mfSeparator, 0, "")
-	appendMenuItem(hMenu, mfString, menuIDQuit, "Quit Flick")
+	appendMenuItem(hMenu, mfString, menuIDQuit, "Quit")
 
 	var pt winPoint
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))

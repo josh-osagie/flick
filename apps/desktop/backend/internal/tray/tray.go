@@ -8,7 +8,11 @@ import (
 
 const (
 	DefaultTooltip = "Flick — LAN Clipboard & File Sync"
-	defaultUIURL   = "http://localhost:1420"
+	devUIURL       = "http://localhost:1420"
+
+	// BackgroundFlag is the flickd command-line flag (without dashes) that
+	// starts silently in the tray. The Windows autostart entry passes it.
+	BackgroundFlag = "background"
 )
 
 // Config controls the system tray icon, global hotkey, and dashboard target.
@@ -29,13 +33,17 @@ type Callbacks struct {
 	OnQuit            func()
 }
 
-// DefaultUIURL returns the configured Flick desktop UI URL (FLICK_UI_URL) or
-// the default Vite/desktop URL.
-func DefaultUIURL() string {
+// ResolveDashboardURL is the single source of truth for where "Open Dashboard"
+// points: FLICK_UI_URL if set, else the embedded /dashboard served on uiAddr
+// (release builds), else the Vite dev server.
+func ResolveDashboardURL(uiAddr string, embeddedUI bool) string {
 	if raw := strings.TrimSpace(os.Getenv("FLICK_UI_URL")); raw != "" {
 		return raw
 	}
-	return defaultUIURL
+	if embeddedUI {
+		return "http://" + uiAddr + "/dashboard"
+	}
+	return devUIURL
 }
 
 func (c Config) effectiveTooltip() string {

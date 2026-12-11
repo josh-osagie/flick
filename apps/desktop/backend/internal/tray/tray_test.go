@@ -6,15 +6,26 @@ import (
 	"time"
 )
 
-func TestDefaultUIURL(t *testing.T) {
-	t.Setenv("FLICK_UI_URL", "")
-	if got := DefaultUIURL(); got != "http://localhost:1420" {
-		t.Fatalf("expected default UI URL http://localhost:1420, got %q", got)
+func TestResolveDashboardURL(t *testing.T) {
+	const uiAddr = "127.0.0.1:41732"
+	tests := []struct {
+		name     string
+		env      string
+		embedded bool
+		want     string
+	}{
+		{name: "dev build falls back to Vite", embedded: false, want: "http://localhost:1420"},
+		{name: "release build serves embedded dashboard", embedded: true, want: "http://127.0.0.1:41732/dashboard"},
+		{name: "env override wins over embedded", env: "http://127.0.0.1:5173/dashboard", embedded: true, want: "http://127.0.0.1:5173/dashboard"},
+		{name: "env override wins in dev", env: " http://127.0.0.1:5173/ ", embedded: false, want: "http://127.0.0.1:5173/"},
 	}
-
-	t.Setenv("FLICK_UI_URL", "http://127.0.0.1:5173/dashboard")
-	if got := DefaultUIURL(); got != "http://127.0.0.1:5173/dashboard" {
-		t.Fatalf("expected overridden UI URL, got %q", got)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FLICK_UI_URL", tc.env)
+			if got := ResolveDashboardURL(uiAddr, tc.embedded); got != tc.want {
+				t.Fatalf("ResolveDashboardURL() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

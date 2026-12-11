@@ -12,7 +12,7 @@ const embedDistDir = path.join(backendDir, "internal", "webui", "dist");
 const binDir = path.join(backendDir, "bin");
 const outExe = path.join(binDir, "flick.exe");
 
-const guiSubsystem = process.argv.includes("--gui");
+const consoleSubsystem = process.argv.includes("--console");
 
 function run(command, args, cwd, extraEnv = {}) {
   const isWinBatch = process.platform === "win32" && command === "pnpm";
@@ -46,7 +46,7 @@ try {
   cpSync(desktopDistDir, embedDistDir, { recursive: true });
 
   mkdirSync(binDir, { recursive: true });
-  const ldflags = guiSubsystem ? "-s -w -H=windowsgui" : "-s -w";
+  const ldflags = consoleSubsystem ? "-s -w" : "-s -w -H=windowsgui";
 
   console.log(`[build:windows] Compiling ${outExe} (embedwebui, ldflags="${ldflags}")...`);
   run(

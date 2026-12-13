@@ -17,6 +17,7 @@
     "android": {
       "package": "dev.joshosagie.flick",
       "versionCode": 1,
+      "allowBackup": false,
       "permissions": [
         "android.permission.INTERNET",
         "android.permission.ACCESS_NETWORK_STATE",

@@ -8,9 +8,10 @@ import { getPairingQrPayload } from "../lib/bridge";
 
 interface PairingModalProps {
   onClose: () => void;
+  onQrReady?: () => void;
 }
 
-export function PairingModal({ onClose }: PairingModalProps) {
+export function PairingModal({ onClose, onQrReady }: PairingModalProps) {
   const [payload, setPayload] = useState<QrPairingPayload | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "offline">("loading");
 
@@ -20,11 +21,12 @@ export function PairingModal({ onClose }: PairingModalProps) {
     if (live) {
       setPayload(live);
       setStatus("ready");
+      onQrReady?.();
       return;
     }
     setPayload(null);
     setStatus("offline");
-  }, []);
+  }, [onQrReady]);
 
   useEffect(() => {
     let active = true;
@@ -34,6 +36,7 @@ export function PairingModal({ onClose }: PairingModalProps) {
       if (live) {
         setPayload(live);
         setStatus("ready");
+        onQrReady?.();
       } else {
         setPayload(null);
         setStatus("offline");
@@ -42,7 +45,7 @@ export function PairingModal({ onClose }: PairingModalProps) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [onQrReady]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

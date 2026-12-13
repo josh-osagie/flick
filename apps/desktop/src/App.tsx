@@ -18,8 +18,10 @@ import {
   type DesktopSnapshot,
 } from "./lib/bridge";
 import { useAppRoute } from "./lib/route";
+import { useToasts } from "./lib/useToasts";
 import { FloatingPill } from "./components/FloatingPill";
 import { PairingModal } from "./components/PairingModal";
+import { ToastViewport } from "./components/ToastViewport";
 import { DashboardPage } from "./pages/DashboardPage";
 import { LandingPage } from "./pages/LandingPage";
 
@@ -32,10 +34,14 @@ export function App() {
   const [snapshot, setSnapshot] = useState<DesktopSnapshot | null>(null);
   const [draftText, setDraftText] = useState("");
   const [showPairing, setShowPairing] = useState(false);
+  const showPairingRef = useRef(false);
+  const pairingBaselineRef = useRef<{ deviceId: string | null; pairedAtMs: number | null }>({
+    deviceId: null,
+    pairedAtMs: null,
+  });
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [rebeamedId, setRebeamedId] = useState<string | null>(null);
-  const [historyNotice, setHistoryNotice] = useState<string | null>(null);
-  const noticeTimerRef = useRef<number | null>(null);
+  const { toasts, showToast, dismissToast } = useToasts();
   const [activeTransfer, setActiveTransfer] = useState<ActiveTransfer | null>(null);
   const stagingAbortRef = useRef<AbortController | null>(null);
   const [latestPillEvent, setLatestPillEvent] = useState<TransferHistoryItem | null>(null);
@@ -106,27 +112,54 @@ export function App() {
         flashPill(nextTop);
       }
       lastTopHistoryIdRef.current = nextTop?.id ?? null;
+
+      if (showPairingRef.current && next.connection.peer) {
+        const baseline = pairingBaselineRef.current;
+        const peer = next.connection.peer;
+        const isNewPairing =
+          peer.deviceId !== baseline.deviceId || peer.pairedAtMs !== baseline.pairedAtMs;
+        if (isNewPairing) {
+          showPairingRef.current = false;
+          setShowPairing(false);
+          showToast({
+            tone: "success",
+            message: `Paired with ${peer.deviceName}`,
+            dedupeKey: "pairing-status",
+          });
+        }
+      }
+
       setSnapshot(next);
     });
-  }, [flashPill]);
+  }, [flashPill, showToast]);
 
-  const showHistoryNotice = useCallback((message: string) => {
-    setHistoryNotice(message);
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setHistoryNotice(null);
-    }, 3000);
+  const handleOpenPairing = useCallback(() => {
+    const peer = snapshot?.connection.peer;
+    pairingBaselineRef.current = {
+      deviceId: peer?.deviceId ?? null,
+      pairedAtMs: peer?.pairedAtMs ?? null,
+    };
+    showPairingRef.current = true;
+    setShowPairing(true);
+  }, [snapshot?.connection.peer]);
+
+  const handleClosePairing = useCallback(() => {
+    showPairingRef.current = false;
+    setShowPairing(false);
   }, []);
+
+  const handlePairingQrReady = useCallback(() => {
+    showToast({
+      tone: "info",
+      message: "Pairing started — scan QR with Flick on Android",
+      dedupeKey: "pairing-status",
+    });
+  }, [showToast]);
 
   useEffect(() => {
     return () => {
       if (pillTimerRef.current !== null) {
         window.clearTimeout(pillTimerRef.current);
-      }
-      if (noticeTimerRef.current !== null) {
-        window.clearTimeout(noticeTimerRef.current);
       }
     };
   }, []);
@@ -146,11 +179,15 @@ export function App() {
     const res = await setAutoStart(next);
     if (!res.ok) {
       setSnapshot((cur) => (cur ? { ...cur, autoStart: prev } : cur));
-      showHistoryNotice(res.error ?? "Could not update Start with Windows setting");
+      showToast({
+        tone: "error",
+        message: res.error ?? "Could not update Start with Windows setting",
+      });
     }
   };
 
   const handleUnpair = async () => {
+    const prevPeerName = snapshot?.connection.peer?.deviceName;
     setSnapshot((prev) =>
       prev
         ? {
@@ -168,6 +205,11 @@ export function App() {
     );
     setActiveTransfer(null);
     await unpairDesktopPeer();
+    showToast({
+      tone: "info",
+      message: prevPeerName ? `Unpaired ${prevPeerName}` : "Device unpaired",
+      dedupeKey: "pairing-status",
+    });
   };
 
   const handleSendText = async () => {
@@ -212,7 +254,11 @@ export function App() {
       }
       if (!staged) {
         setActiveTransfer((cur) => (cur?.id === localId ? null : cur));
-        showHistoryNotice(`Could not send ${file.name} — check file size (max 500 MB) and that flickd is running`);
+        showToast({
+          tone: "error",
+          message: `Could not send ${file.name} — check size (max 500 MB) and that flickd is running`,
+          dedupeKey: `send-error:${file.name}`,
+        });
         continue;
       }
 
@@ -230,10 +276,18 @@ export function App() {
               }
             : cur,
         );
-        showHistoryNotice(`Offered ${staged.fileName} to ${peerName}`);
+        showToast({
+          tone: "info",
+          message: `Sending ${staged.fileName} to ${peerName}`,
+          dedupeKey: "file-transfer-status",
+        });
       } else {
         setActiveTransfer((cur) => (cur?.id === localId ? null : cur));
-        showHistoryNotice(`Queued ${staged.fileName} — open Flick on ${peerName} to start transfer`);
+        showToast({
+          tone: "info",
+          message: `Queued ${staged.fileName} — open Flick on ${peerName} to transfer`,
+          dedupeKey: "file-transfer-status",
+        });
       }
     }
   };
@@ -246,13 +300,17 @@ export function App() {
       prev && prev.activeTransfer?.id === id ? { ...prev, activeTransfer: null } : prev,
     );
     await cancelActiveTransfer(id);
-    showHistoryNotice("Cancelled active transfer");
+    showToast({
+      tone: "info",
+      message: "Cancelled active transfer",
+      dedupeKey: "file-transfer-status",
+    });
   };
 
   const handleCopy = async (item: TransferHistoryItem) => {
     const res = await copyHistoryItem(item);
     if (!res.ok) {
-      showHistoryNotice(res.error ?? "Could not copy item");
+      showToast({ tone: "error", message: res.error ?? "Could not copy item" });
       return;
     }
     setCopiedId(item.id);
@@ -262,14 +320,14 @@ export function App() {
   const handleOpenFile = async (item: TransferHistoryItem) => {
     const res = await openHistoryFile(item.id);
     if (!res.ok) {
-      showHistoryNotice(res.error ?? "File no longer exists on disk");
+      showToast({ tone: "error", message: res.error ?? "File no longer exists on disk" });
     }
   };
 
   const handleRebeam = async (item: TransferHistoryItem) => {
     const res = await rebeamHistoryItem(item.id);
     if (!res.ok) {
-      showHistoryNotice(res.error ?? "Could not re-beam item");
+      showToast({ tone: "error", message: res.error ?? "Could not re-beam item" });
       return;
     }
     setRebeamedId(item.id);
@@ -279,7 +337,7 @@ export function App() {
   const handleClearHistory = async () => {
     const res = await clearTransferHistory();
     if (!res.ok) {
-      showHistoryNotice(res.error ?? "Could not clear history");
+      showToast({ tone: "error", message: res.error ?? "Could not clear history" });
       return;
     }
     lastTopHistoryIdRef.current = null;
@@ -320,7 +378,7 @@ export function App() {
         <LandingPage
           variant="local"
           onOpenDashboard={() => navigate("dashboard")}
-          onOpenPairing={() => setShowPairing(true)}
+          onOpenPairing={handleOpenPairing}
         />
       ) : (
         <DashboardPage
@@ -331,7 +389,7 @@ export function App() {
           onBeamFiles={(files) => void handleBeamFiles(files)}
           onTogglePause={() => void handleTogglePause()}
           onToggleAutoStart={() => void handleToggleAutoStart()}
-          onOpenPairing={() => setShowPairing(true)}
+          onOpenPairing={handleOpenPairing}
           onUnpair={() => void handleUnpair()}
           onCopyItem={(item) => void handleCopy(item)}
           onOpenFile={(item) => void handleOpenFile(item)}
@@ -339,7 +397,6 @@ export function App() {
           onClearHistory={() => void handleClearHistory()}
           copiedId={copiedId}
           rebeamedId={rebeamedId}
-          historyNotice={historyNotice}
           activeTransfer={effectiveActiveTransfer}
           latestPillEvent={latestPillEvent}
           onDismissPill={dismissPill}
@@ -349,8 +406,12 @@ export function App() {
         />
       )}
 
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+
       <AnimatePresence>
-        {showPairing && <PairingModal onClose={() => setShowPairing(false)} />}
+        {showPairing && (
+          <PairingModal onClose={handleClosePairing} onQrReady={handlePairingQrReady} />
+        )}
       </AnimatePresence>
     </div>
   );

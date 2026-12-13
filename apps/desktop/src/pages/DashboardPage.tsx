@@ -43,7 +43,6 @@ interface DashboardPageProps {
   onClearHistory: () => void;
   copiedId: string | null;
   rebeamedId: string | null;
-  historyNotice: string | null;
   activeTransfer: ActiveTransfer | null;
   latestPillEvent: TransferHistoryItem | null;
   onDismissPill: () => void;
@@ -75,7 +74,6 @@ export function DashboardPage({
   onClearHistory,
   copiedId,
   rebeamedId,
-  historyNotice,
   activeTransfer,
   latestPillEvent,
   onDismissPill,
@@ -379,15 +377,6 @@ export function DashboardPage({
                 </div>
               </div>
             </div>
-
-            {historyNotice && (
-              <div
-                role="status"
-                className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900"
-              >
-                {historyNotice}
-              </div>
-            )}
 
             {filteredHistory.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-stone-200 bg-white/60 px-6 py-12 text-center">

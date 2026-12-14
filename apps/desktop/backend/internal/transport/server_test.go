@@ -358,12 +358,59 @@ func TestLocalUIAPI(t *testing.T) {
 		t.Fatalf("expected state to be paused")
 	}
 
-	// POST /api/send-text
+	// POST /api/send-text while unpaired -> 409 Conflict, no history item recorded.
+	unpairedResp, err := http.Post(ts.URL+"/api/send-text", "application/json", strings.NewReader(`{"text":"hello flick"}`))
+	if err != nil {
+		t.Fatalf("POST /api/send-text (unpaired) failed: %v", err)
+	}
+	var unpairedErr errorBody
+	_ = json.NewDecoder(unpairedResp.Body).Decode(&unpairedErr)
+	unpairedResp.Body.Close()
+	if unpairedResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when unpaired, got %d", unpairedResp.StatusCode)
+	}
+	if unpairedErr.Error != "no paired device — pair a phone first" {
+		t.Fatalf("unexpected unpaired error: %q", unpairedErr.Error)
+	}
+	if len(state.Snapshot().History) != 0 {
+		t.Fatalf("expected no history recorded while unpaired, got %d items", len(state.Snapshot().History))
+	}
+
+	// POST /api/send-text while paired but offline -> 409 Conflict, no history item recorded.
+	state.mu.Lock()
+	state.pairedPeer = &protocol.PairedPeer{
+		DeviceID:   "and-pixel9",
+		DeviceName: "Pixel 9 Pro",
+		Platform:   "android",
+	}
+	state.mu.Unlock()
+	offlineResp, err := http.Post(ts.URL+"/api/send-text", "application/json", strings.NewReader(`{"text":"hello flick"}`))
+	if err != nil {
+		t.Fatalf("POST /api/send-text (offline) failed: %v", err)
+	}
+	var offlineErr errorBody
+	_ = json.NewDecoder(offlineResp.Body).Decode(&offlineErr)
+	offlineResp.Body.Close()
+	if offlineResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when offline, got %d", offlineResp.StatusCode)
+	}
+	if offlineErr.Error != "phone is offline — open Flick on your phone to send text" {
+		t.Fatalf("unexpected offline error: %q", offlineErr.Error)
+	}
+	if len(state.Snapshot().History) != 0 {
+		t.Fatalf("expected no history recorded while offline, got %d items", len(state.Snapshot().History))
+	}
+
+	// POST /api/send-text while paired and online -> 200 OK.
+	state.activeConns.Store(1)
 	sendResp, err := http.Post(ts.URL+"/api/send-text", "application/json", strings.NewReader(`{"text":"hello flick"}`))
 	if err != nil {
 		t.Fatalf("POST /api/send-text failed: %v", err)
 	}
 	defer sendResp.Body.Close()
+	if sendResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /api/send-text when connected, got %d", sendResp.StatusCode)
+	}
 	var item protocol.TransferHistoryItem
 	if err := json.NewDecoder(sendResp.Body).Decode(&item); err != nil {
 		t.Fatalf("decode sent item: %v", err)
@@ -1726,8 +1773,53 @@ func TestPersistentHistoryRebeamAndClear(t *testing.T) {
 	outbound := reloaded.subscribeOutbound()
 	defer reloaded.unsubscribeOutbound(outbound)
 
-	// 2. POST /api/rebeam for text -> 200 OK and broadcasts clip_text.
+	// 1b. POST /api/rebeam while unpaired -> 409 Conflict and no outbound frame.
 	rebeamTextBody, _ := json.Marshal(map[string]string{"id": topBeforeRestart.ID})
+	unpairedRebeamResp, err := http.Post(uiSrv.URL+"/api/rebeam", "application/json", bytes.NewReader(rebeamTextBody))
+	if err != nil {
+		t.Fatalf("POST /api/rebeam (unpaired) failed: %v", err)
+	}
+	var unpairedRebeamErr errorBody
+	_ = json.NewDecoder(unpairedRebeamResp.Body).Decode(&unpairedRebeamErr)
+	unpairedRebeamResp.Body.Close()
+	if unpairedRebeamResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for unpaired re-beam, got %d", unpairedRebeamResp.StatusCode)
+	}
+	if unpairedRebeamErr.Error != "no paired device — pair a phone first" {
+		t.Fatalf("unexpected unpaired re-beam error: %q", unpairedRebeamErr.Error)
+	}
+
+	// 1c. POST /api/rebeam while paired but offline -> 409 Conflict and no outbound frame.
+	reloaded.mu.Lock()
+	reloaded.pairedPeer = &protocol.PairedPeer{
+		DeviceID:   "and-pixel9",
+		DeviceName: "Pixel 9 Pro",
+		Platform:   "android",
+	}
+	reloaded.mu.Unlock()
+	offlineRebeamResp, err := http.Post(uiSrv.URL+"/api/rebeam", "application/json", bytes.NewReader(rebeamTextBody))
+	if err != nil {
+		t.Fatalf("POST /api/rebeam (offline) failed: %v", err)
+	}
+	var offlineRebeamErr errorBody
+	_ = json.NewDecoder(offlineRebeamResp.Body).Decode(&offlineRebeamErr)
+	offlineRebeamResp.Body.Close()
+	if offlineRebeamResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for offline re-beam, got %d", offlineRebeamResp.StatusCode)
+	}
+	if offlineRebeamErr.Error != "phone is offline — open Flick on your phone to re-beam" {
+		t.Fatalf("unexpected offline re-beam error: %q", offlineRebeamErr.Error)
+	}
+	select {
+	case raw := <-outbound:
+		t.Fatalf("expected no outbound frame while offline, got %s", raw)
+	default:
+	}
+
+	// Mark peer online for successful re-beam assertions below.
+	reloaded.activeConns.Store(1)
+
+	// 2. POST /api/rebeam for text -> 200 OK and broadcasts clip_text.
 	resp, err := http.Post(uiSrv.URL+"/api/rebeam", "application/json", bytes.NewReader(rebeamTextBody))
 	if err != nil {
 		t.Fatalf("POST /api/rebeam (text) failed: %v", err)
@@ -2008,6 +2100,15 @@ func TestLocalUISecurityHardening(t *testing.T) {
 	}
 
 	// 5. SavedPath outside SaveDir -> 403 on /api/open-file, /api/reveal, /api/rebeam, /api/copy.
+	state.mu.Lock()
+	state.pairedPeer = &protocol.PairedPeer{
+		DeviceID:   "and-pixel9",
+		DeviceName: "Pixel 9 Pro",
+		Platform:   "android",
+	}
+	state.mu.Unlock()
+	state.activeConns.Store(1)
+
 	outsideFile := filepath.Join(outsideDir, "secret.txt")
 	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o644); err != nil {
 		t.Fatalf("failed to write outside file: %v", err)

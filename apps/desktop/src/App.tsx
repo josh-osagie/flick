@@ -215,8 +215,17 @@ export function App() {
   const handleSendText = async () => {
     const trimmed = draftText.trim();
     if (!trimmed || !snapshot) return;
+    const res = await sendClipboardText(trimmed);
+    if (!res.ok) {
+      showToast({
+        tone: "error",
+        message: res.error,
+        dedupeKey: "send-text-error",
+      });
+      return;
+    }
     setDraftText("");
-    const item = await sendClipboardText(trimmed);
+    const { item } = res;
     lastTopHistoryIdRef.current = item.id;
     setSnapshot((prev) => {
       if (!prev) return prev;

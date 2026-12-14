@@ -89,6 +89,12 @@ export function DashboardPage({
   const history = snapshot?.history ?? [];
   const isPaused = snapshot?.paused ?? false;
   const isConnected = snapshot?.connection.status === "connected";
+  const isPaired = Boolean(snapshot?.connection.peer);
+  const rebeamTooltip = isConnected
+    ? "Re-Beam to paired device"
+    : isPaired
+      ? "Phone offline — open Flick on your phone to re-beam"
+      : "Pair a phone to re-beam";
 
   const counts = useMemo(
     () => ({
@@ -206,15 +212,28 @@ export function DashboardPage({
                 value={draftText}
                 onChange={(e) => onDraftTextChange(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") onSendText();
+                  if (e.key === "Enter" && isConnected && draftText.trim()) onSendText();
                 }}
-                placeholder="Send a link, OTP, or text snippet to your phone…"
+                placeholder={
+                  isConnected
+                    ? "Send a link, OTP, or text snippet to your phone…"
+                    : isPaired
+                      ? "Phone offline — open Flick on your phone to send text…"
+                      : "Pair a phone to send links, OTPs, or text snippets…"
+                }
                 className="flex-1 bg-transparent px-3 py-1.5 text-sm text-[#141416] placeholder:text-stone-400 focus:outline-none"
               />
               <button
                 type="button"
                 onClick={onSendText}
-                disabled={!draftText.trim()}
+                disabled={!isConnected || !draftText.trim()}
+                title={
+                  isConnected
+                    ? "Send to phone"
+                    : isPaired
+                      ? "Phone offline — open Flick on your phone to send text"
+                      : "Pair a phone to send text"
+                }
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#7C3AED] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#6D28D9] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Send className="h-3.5 w-3.5" />
@@ -462,9 +481,10 @@ export function DashboardPage({
                           <button
                             type="button"
                             onClick={() => onRebeamItem(item)}
-                            title="Re-Beam to paired device"
-                            aria-label="Re-Beam to paired device"
-                            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold transition ${
+                            disabled={!isConnected}
+                            title={rebeamTooltip}
+                            aria-label={rebeamTooltip}
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:border-stone-200 disabled:bg-stone-50 disabled:text-stone-400 disabled:hover:border-stone-200 disabled:hover:text-stone-400 ${
                               isRebeamed
                                 ? "bg-violet-100 text-[#6D28D9]"
                                 : "border border-stone-200 bg-white text-stone-700 hover:border-[#7C3AED]/40 hover:text-[#7C3AED]"

@@ -115,25 +115,42 @@ export async function unpairDesktopPeer(): Promise<void> {
   });
 }
 
-export async function sendClipboardText(text: string): Promise<TransferHistoryItem> {
-  const live = await fetchBackend<TransferHistoryItem>("/send-text", {
-    method: "POST",
-    body: JSON.stringify({ text }),
-  });
-  if (live) {
-    return live;
+export type SendTextResult =
+  | { ok: true; item: TransferHistoryItem }
+  | { ok: false; error: string };
+
+export async function sendClipboardText(text: string): Promise<SendTextResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetch(`${FLICKD_API_BASE}/send-text`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Flick-Client": "1",
+      },
+      body: JSON.stringify({ text }),
+      signal: controller.signal,
+    });
+    if (res.ok) {
+      const item = (await res.json()) as TransferHistoryItem;
+      return { ok: true, item };
+    }
+    let message = `Request failed (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) {
+        message = data.error;
+      }
+    } catch {
+      // Ignore JSON parse errors on error response.
+    }
+    return { ok: false, error: message };
+  } catch {
+    return { ok: false, error: "Could not reach Flick desktop service" };
+  } finally {
+    clearTimeout(timeout);
   }
-  return {
-    id: crypto.randomUUID(),
-    direction: "outgoing",
-    kind: "text",
-    peerName: "Android",
-    previewText: text,
-    sizeBytes: new TextEncoder().encode(text).length,
-    elapsedMs: 4 + Math.floor(Math.random() * 5),
-    copiedToClipboard: true,
-    timestampMs: Date.now(),
-  };
 }
 
 export interface StagedFileResponse {

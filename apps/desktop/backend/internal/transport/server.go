@@ -2083,6 +2083,19 @@ func (s *AppState) handleAPIAutoStart(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *AppState) requireConnectedPeer(action string) (int, string, bool) {
+	s.mu.RLock()
+	paired := s.pairedPeer != nil
+	s.mu.RUnlock()
+	if !paired {
+		return http.StatusConflict, "no paired device — pair a phone first", false
+	}
+	if s.activeConns.Load() <= 0 {
+		return http.StatusConflict, fmt.Sprintf("phone is offline — open Flick on your phone to %s", action), false
+	}
+	return 0, "", true
+}
+
 func (s *AppState) handleAPISendText(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Text string `json:"text"`
@@ -2093,6 +2106,10 @@ func (s *AppState) handleAPISendText(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.Text) == "" {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "text is required"})
+		return
+	}
+	if status, msg, ok := s.requireConnectedPeer("send text"); !ok {
+		writeJSON(w, status, errorBody{Error: msg})
 		return
 	}
 	item := s.SendText(body.Text)
@@ -2466,6 +2483,10 @@ func (s *AppState) handleAPIRebeam(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(body.ID)
 	if id == "" {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "id is required"})
+		return
+	}
+	if status, msg, ok := s.requireConnectedPeer("re-beam"); !ok {
+		writeJSON(w, status, errorBody{Error: msg})
 		return
 	}
 

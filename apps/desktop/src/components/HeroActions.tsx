@@ -2,13 +2,13 @@ import { ArrowRight, Download, Github, QrCode, Smartphone } from "lucide-react";
 import { ANDROID_APK_URL, GITHUB_REPO_URL, WINDOWS_INSTALLER_URL } from "../lib/siteConfig";
 
 const primaryPillClass =
-  "inline-flex cursor-pointer items-center gap-2 rounded-full bg-white px-6 py-2.5 text-sm font-semibold text-[#141416] shadow-[0_10px_28px_rgba(20,20,22,0.18)] transition hover:-translate-y-0.5 hover:bg-violet-50 active:translate-y-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white";
+  "inline-flex cursor-pointer items-center gap-2 rounded-lg bg-white px-5 py-2.5 text-sm font-semibold text-[#141416] shadow-[0_10px_28px_rgba(20,20,22,0.18)] transition hover:-translate-y-0.5 hover:bg-violet-50 active:translate-y-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white";
 
 const secondaryPillClass =
-  "inline-flex cursor-pointer items-center gap-2 rounded-full border border-white/35 bg-white/5 px-5 py-2.5 text-sm font-medium text-white transition hover:-translate-y-0.5 hover:border-white/65 hover:bg-white/15 active:translate-y-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white";
+  "inline-flex cursor-pointer items-center gap-2 rounded-lg border border-white/30 bg-white/5 px-5 py-2.5 text-sm font-medium text-white transition hover:-translate-y-0.5 hover:border-white/60 hover:bg-white/15 active:translate-y-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white";
 
 const navPillClass =
-  "inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/25 bg-white/10 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-white/20 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white";
+  "inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-white/20 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white";
 
 /* ── Local (dev / embedded flick.exe) ─────────────────────────────── */
 

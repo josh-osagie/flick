@@ -5,6 +5,7 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -76,6 +77,8 @@ class FlickPairingClient(private val context: Context) {
         private const val PREFS_NAME = "flick_pairing_store"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_PINNED_PEER = "pinned_peer_json"
+        private const val KEY_PREVIOUS_PEERS = "previous_peers_json"
+        private const val MAX_PREVIOUS_PEERS = 5
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 10_000
 
@@ -389,7 +392,73 @@ class FlickPairingClient(private val context: Context) {
     }
 
     fun clearPinnedPeer() {
+        getPinnedPeer()?.let { recordPreviousPeer(it) }
         prefs.edit().remove(KEY_PINNED_PEER).apply()
+    }
+
+    fun getPreviousPeers(): List<PinnedPeer> {
+        val raw = prefs.getString(KEY_PREVIOUS_PEERS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val result = mutableListOf<PinnedPeer>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val deviceId = obj.optString("deviceId", "").trim()
+                val deviceName = obj.optString("deviceName", "").trim()
+                val platform = obj.optString("platform", "windows").trim().ifEmpty { "windows" }
+                val certFingerprint = obj.optString("certFingerprint", "").trim()
+                if (deviceId.isEmpty() && certFingerprint.isEmpty()) continue
+                result.add(
+                    PinnedPeer(
+                        deviceId = deviceId,
+                        deviceName = deviceName.ifEmpty { "Windows PC" },
+                        platform = platform,
+                        certFingerprint = certFingerprint,
+                        lastKnownIp = obj.optString("lastKnownIp", "").ifEmpty { null },
+                        lastKnownPort = obj.optInt("lastKnownPort", -1).takeIf { it > 0 },
+                        pairedAtMs = obj.optLong("lastSeenMs", obj.optLong("pairedAtMs", 0L)),
+                    ),
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun forgetPreviousPeer(deviceId: String) {
+        val targetId = deviceId.trim()
+        if (targetId.isEmpty()) return
+        val remaining = getPreviousPeers().filterNot { it.deviceId == targetId }
+        savePreviousPeers(remaining)
+    }
+
+    private fun recordPreviousPeer(peer: PinnedPeer) {
+        val normalizedFp = normalizeFingerprint(peer.certFingerprint)
+        val existing = getPreviousPeers().filterNot { candidate ->
+            (peer.deviceId.isNotEmpty() && candidate.deviceId == peer.deviceId) ||
+                (normalizedFp.isNotEmpty() && normalizeFingerprint(candidate.certFingerprint) == normalizedFp)
+        }
+        val updatedEntry = peer.copy(pairedAtMs = System.currentTimeMillis())
+        val updated = (listOf(updatedEntry) + existing).take(MAX_PREVIOUS_PEERS)
+        savePreviousPeers(updated)
+    }
+
+    private fun savePreviousPeers(peers: List<PinnedPeer>) {
+        val arr = JSONArray()
+        for (peer in peers.take(MAX_PREVIOUS_PEERS)) {
+            val obj = JSONObject().apply {
+                put("deviceId", peer.deviceId)
+                put("deviceName", peer.deviceName)
+                put("platform", peer.platform)
+                put("certFingerprint", peer.certFingerprint)
+                if (peer.lastKnownIp != null) put("lastKnownIp", peer.lastKnownIp)
+                if (peer.lastKnownPort != null) put("lastKnownPort", peer.lastKnownPort)
+                put("lastSeenMs", peer.pairedAtMs)
+            }
+            arr.put(obj)
+        }
+        prefs.edit().putString(KEY_PREVIOUS_PEERS, arr.toString()).apply()
     }
 
     private fun savePinnedPeer(peer: PinnedPeer) {
@@ -403,6 +472,7 @@ class FlickPairingClient(private val context: Context) {
             put("pairedAtMs", peer.pairedAtMs)
         }
         prefs.edit().putString(KEY_PINNED_PEER, obj.toString()).apply()
+        recordPreviousPeer(peer)
     }
 
     private fun createServerPinnedSslContext(expectedFingerprint: String): SSLContext {

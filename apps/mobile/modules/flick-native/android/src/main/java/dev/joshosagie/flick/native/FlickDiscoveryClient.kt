@@ -22,6 +22,14 @@ data class DiscoveredEndpoint(
     val source: String,
 )
 
+data class DiscoveredBeacon(
+    val deviceId: String,
+    val deviceName: String,
+    val ip: String,
+    val port: Int,
+    val certFingerprint: String,
+)
+
 /**
  * Discovers a paired Flick Windows desktop peer on the local Wi-Fi network using:
  * 1. Android NsdManager mDNS (`_flick._tcp.`) matching TXT `device_id` / `pub_fp`.
@@ -94,6 +102,88 @@ class FlickDiscoveryClient(private val context: Context) {
         }
 
         return null
+    }
+
+    /**
+     * Broadcasts a UDP `FLICK_DISCOVER_V1` probe on port 41731 (plus optional unicast hints for
+     * previously known peers) and collects all responding LAN beacons within [timeoutMs],
+     * deduplicated by `deviceId`.
+     */
+    fun scanNearbyDevices(
+        timeoutMs: Long = 1500L,
+        knownPeers: List<PinnedPeer> = emptyList(),
+    ): List<DiscoveredBeacon> {
+        val probeBytes = UDP_PROBE_MAGIC.toByteArray(Charsets.UTF_8)
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(200L)
+        val discovered = linkedMapOf<String, DiscoveredBeacon>()
+
+        var socket: DatagramSocket? = null
+        try {
+            socket = DatagramSocket().apply {
+                broadcast = true
+                soTimeout = 250
+            }
+
+            // Direct unicast probes to previously known IPs (fast path on routers that drop broadcast).
+            for (peer in knownPeers) {
+                val cachedIp = peer.lastKnownIp?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                try {
+                    val addr = InetAddress.getByName(cachedIp)
+                    val targetPort = peer.lastKnownPort ?: DEFAULT_LAN_PORT
+                    socket.send(DatagramPacket(probeBytes, probeBytes.size, addr, targetPort))
+                    if (targetPort != DEFAULT_LAN_PORT) {
+                        socket.send(DatagramPacket(probeBytes, probeBytes.size, addr, DEFAULT_LAN_PORT))
+                    }
+                } catch (_: Exception) {
+                    // Continue with broadcast probes.
+                }
+            }
+
+            // Broadcast probe to all active IPv4 subnet broadcast addresses + 255.255.255.255.
+            for (broadcastAddr in collectBroadcastAddresses()) {
+                try {
+                    socket.send(DatagramPacket(probeBytes, probeBytes.size, broadcastAddr, DEFAULT_LAN_PORT))
+                } catch (_: Exception) {
+                    // Ignore interface-specific send errors.
+                }
+            }
+
+            val recvBuf = ByteArray(2048)
+            while (System.currentTimeMillis() < deadline) {
+                val packet = DatagramPacket(recvBuf, recvBuf.size)
+                try {
+                    socket.receive(packet)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: Exception) {
+                    break
+                }
+
+                val raw = String(packet.data, packet.offset, packet.length, Charsets.UTF_8).trim()
+                val parsed = parseBeaconResponse(raw, packet.address?.hostAddress) ?: continue
+                val dedupKey = parsed.deviceId.ifEmpty {
+                    FlickPairingClient.normalizeFingerprint(parsed.certFingerprint)
+                }
+                if (dedupKey.isEmpty() || discovered.containsKey(dedupKey)) continue
+
+                discovered[dedupKey] = DiscoveredBeacon(
+                    deviceId = parsed.deviceId,
+                    deviceName = parsed.deviceName,
+                    ip = parsed.ip,
+                    port = parsed.port,
+                    certFingerprint = parsed.certFingerprint,
+                )
+            }
+        } catch (_: Exception) {
+            // Return any beacons collected before error.
+        } finally {
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        return discovered.values.toList()
     }
 
     @Suppress("DEPRECATION")

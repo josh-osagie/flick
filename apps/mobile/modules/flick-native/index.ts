@@ -9,6 +9,14 @@ export interface PairWithQrResult {
   certFingerprint: string;
 }
 
+export interface DetectedPreviousPeer {
+  deviceId: string;
+  deviceName: string;
+  ip: string;
+  port: number;
+  certFingerprint: string;
+}
+
 export type SessionConnectionStatus =
   | "connected"
   | "searching"
@@ -45,6 +53,8 @@ interface FlickNativeModuleSpec {
   startBackgroundService(): Promise<void>;
   stopBackgroundService(): Promise<void>;
   unpairPeer(): Promise<void>;
+  detectPreviouslyPairedPeers(): Promise<DetectedPreviousPeer[]>;
+  forgetPreviousPeer(deviceId: string): Promise<void>;
   isAutoSyncEnabled(): Promise<boolean>;
   openAccessibilitySettings(): Promise<void>;
   sendClipboardText(text: string): Promise<boolean>;
@@ -116,6 +126,20 @@ export async function stopBackgroundService(): Promise<void> {
 
 export async function unpairPeer(): Promise<void> {
   return getNativeModuleOrThrow().unpairPeer();
+}
+
+export async function detectPreviouslyPairedPeers(): Promise<DetectedPreviousPeer[]> {
+  if (!nativeModule) {
+    return [];
+  }
+  return nativeModule.detectPreviouslyPairedPeers();
+}
+
+export async function forgetPreviousPeer(deviceId: string): Promise<void> {
+  if (!nativeModule) {
+    return;
+  }
+  return nativeModule.forgetPreviousPeer(deviceId);
 }
 
 export async function isAutoSyncEnabled(): Promise<boolean> {

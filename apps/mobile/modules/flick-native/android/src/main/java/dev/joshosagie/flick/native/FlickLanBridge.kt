@@ -8,6 +8,14 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import javax.net.ssl.SSLContext
 
+data class DetectedPreviousPeer(
+    val deviceId: String,
+    val deviceName: String,
+    val ip: String,
+    val port: Int,
+    val certFingerprint: String,
+)
+
 /**
  * Android native bridge for:
  * 1. NsdManager mDNS discovery of `_flick._tcp.` Windows peers on LAN.
@@ -45,6 +53,53 @@ class FlickLanBridge(private val context: Context) {
     fun unpairDesktopPeer() {
         controlClient.disconnectPeer()
         pairingClient.clearPinnedPeer()
+    }
+
+    /**
+     * Scans the local Wi-Fi for active Flick desktop beacons and intersects them with previously
+     * paired peers. Never connects or auto-pairs — purely passive detection for the unpaired UI.
+     */
+    fun detectPreviouslyPairedPeers(timeoutMs: Long = 1500L): List<DetectedPreviousPeer> {
+        val previousPeers = pairingClient.getPreviousPeers()
+        if (previousPeers.isEmpty()) {
+            return emptyList()
+        }
+
+        val beacons = discoveryClient.scanNearbyDevices(
+            timeoutMs = timeoutMs,
+            knownPeers = previousPeers,
+        )
+        if (beacons.isEmpty()) {
+            return emptyList()
+        }
+
+        val matched = linkedMapOf<String, DetectedPreviousPeer>()
+        for (beacon in beacons) {
+            val beaconFp = FlickPairingClient.normalizeFingerprint(beacon.certFingerprint)
+            val previous = previousPeers.firstOrNull { peer ->
+                val matchesId = beacon.deviceId.isNotEmpty() && peer.deviceId == beacon.deviceId
+                val matchesFp = beaconFp.isNotEmpty() &&
+                    FlickPairingClient.normalizeFingerprint(peer.certFingerprint) == beaconFp
+                matchesId || matchesFp
+            } ?: continue
+
+            val effectiveId = beacon.deviceId.ifEmpty { previous.deviceId }
+            if (effectiveId.isEmpty() || matched.containsKey(effectiveId)) continue
+
+            matched[effectiveId] = DetectedPreviousPeer(
+                deviceId = effectiveId,
+                deviceName = beacon.deviceName.ifEmpty { previous.deviceName },
+                ip = beacon.ip,
+                port = beacon.port,
+                certFingerprint = beacon.certFingerprint.ifEmpty { previous.certFingerprint },
+            )
+        }
+
+        return matched.values.toList()
+    }
+
+    fun forgetPreviousPeer(deviceId: String) {
+        pairingClient.forgetPreviousPeer(deviceId)
     }
 
     fun connectToPairedPeer() {

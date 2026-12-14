@@ -90,6 +90,22 @@ class FlickNativeModule : Module() {
             requireBridge().unpairDesktopPeer()
         }
 
+        AsyncFunction("detectPreviouslyPairedPeers") {
+            requireBridge().detectPreviouslyPairedPeers().map { peer ->
+                mapOf(
+                    "deviceId" to peer.deviceId,
+                    "deviceName" to peer.deviceName,
+                    "ip" to peer.ip,
+                    "port" to peer.port,
+                    "certFingerprint" to peer.certFingerprint,
+                )
+            }
+        }
+
+        AsyncFunction("forgetPreviousPeer") { deviceId: String ->
+            requireBridge().forgetPreviousPeer(deviceId)
+        }
+
         AsyncFunction("isAutoSyncEnabled") {
             FlickClipboardAccessibilityService.isServiceEnabled(requireAppContext())
         }

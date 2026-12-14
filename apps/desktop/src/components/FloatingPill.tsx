@@ -3,7 +3,8 @@ import { Pause, Play, X } from "lucide-react";
 import { formatSpeed, getTransferQuip, springs } from "@flick/ui-kit";
 import type { TransferHistoryItem } from "@flick/protocol";
 import type { ActiveTransfer } from "../lib/bridge";
-import { BoltDoodle, MagnetDoodle, PaperPlaneDoodle, SquiggleProgress } from "./Doodles";
+import { MagnetDoodle, PaperPlaneDoodle, SquiggleProgress } from "./Doodles";
+import { FlickLogo } from "./FlickLogo";
 
 interface FloatingPillProps {
   activeTransfer: ActiveTransfer | null;
@@ -59,7 +60,7 @@ export function FloatingPill({
               className="flex items-center gap-3"
             >
               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#7C3AED] text-white">
-                <BoltDoodle className="h-3.5 w-3.5" />
+                <FlickLogo className="h-3.5 w-3.5" />
               </span>
               <div className="flex flex-col leading-tight">
                 <span className="max-w-[220px] truncate text-xs font-semibold tracking-tight text-white">

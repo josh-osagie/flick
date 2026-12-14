@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { motion } from "framer-motion";
-import { BoltDoodle } from "./Doodles";
+import { FlickLogo } from "./FlickLogo";
 import { HorizonIllustration } from "./HorizonIllustration";
 
 interface HeroSectionProps {
@@ -24,7 +24,7 @@ export function HeroSection({ navAction, actions }: HeroSectionProps) {
           className="flex items-center gap-2.5 focus:outline-none"
         >
           <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/15 ring-1 ring-white/25 backdrop-blur-sm">
-            <BoltDoodle className="h-4 w-4 text-white" />
+            <FlickLogo className="h-4 w-4 text-white" />
           </span>
           <span className="text-[15px] font-bold tracking-tight">Flick</span>
         </a>

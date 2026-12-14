@@ -22,7 +22,7 @@ import type { TransferHistoryItem } from "@flick/protocol";
 import { formatBytes, formatDurationMs, formatSpeed, springs } from "@flick/ui-kit";
 import type { ActiveTransfer, DesktopSnapshot } from "../lib/bridge";
 import { ConnectedDevicesCard } from "../components/ConnectedDevicesCard";
-import { BoltDoodle } from "../components/Doodles";
+import { FlickLogo } from "../components/FlickLogo";
 import { FloatingPill } from "../components/FloatingPill";
 
 type FeedFilter = "all" | "text" | "image" | "file";
@@ -141,7 +141,7 @@ export function DashboardPage({
               title="Back to landing page"
             >
               <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#7C3AED] text-white">
-                <BoltDoodle className="h-3.5 w-3.5" />
+                <FlickLogo className="h-3.5 w-3.5" />
               </span>
               <span>Flick</span>
             </button>

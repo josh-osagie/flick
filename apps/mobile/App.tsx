@@ -25,7 +25,9 @@ import { QrPairingPayloadSchema, type PairedPeer } from "@flick/protocol";
 import {
   clearTransferHistory,
   connectToPairedPeer,
+  detectPreviouslyPairedPeers,
   disconnectPeer,
+  forgetPreviousPeer,
   getPairedPeer,
   getSessionStatus,
   getTransferHistory,
@@ -39,6 +41,7 @@ import {
   startBackgroundService,
   stopBackgroundService,
   unpairPeer,
+  type DetectedPreviousPeer,
   type MobileTransferHistoryItem,
   type SessionStatus,
 } from "./modules/flick-native";
@@ -57,17 +60,11 @@ const EMERALD_DOT = "#22C55E";
 const EMERALD_SOFT = "#ECFDF5";
 const EMERALD_BORDER = "#BBF7D0";
 
-const AMBER_INK = "#B45309";
-const AMBER_DOT = "#F59E0B";
-const AMBER_SOFT = "#FFFBEB";
-const AMBER_BORDER = "#FDE68A";
-
 const DANGER_INK = "#B91C1C";
 const DANGER_SOFT = "#FEF2F2";
 const DANGER_BORDER = "#FECACA";
 
 const STONE_SOFT = "#F4F3EE";
-const STONE_DOT = "#A8A29E";
 
 type PairingPhase =
   | { kind: "idle" }
@@ -114,6 +111,62 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function LogoutIcon({ color = INK, size = 18 }: { color?: string; size?: number }) {
+  const stroke = Math.max(1.6, size * 0.1);
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
+      {/* Left door frame */}
+      <View
+        style={{
+          position: "absolute",
+          left: size * 0.1,
+          width: size * 0.44,
+          height: size * 0.78,
+          borderLeftWidth: stroke,
+          borderTopWidth: stroke,
+          borderBottomWidth: stroke,
+          borderColor: color,
+          borderTopLeftRadius: size * 0.16,
+          borderBottomLeftRadius: size * 0.16,
+        }}
+      />
+      {/* Arrow shaft */}
+      <View
+        style={{
+          position: "absolute",
+          left: size * 0.4,
+          width: size * 0.44,
+          height: stroke,
+          backgroundColor: color,
+          borderRadius: stroke / 2,
+        }}
+      />
+      {/* Arrowhead chevron */}
+      <View
+        style={{
+          position: "absolute",
+          right: size * 0.14,
+          width: size * 0.3,
+          height: size * 0.3,
+          borderTopWidth: stroke,
+          borderRightWidth: stroke,
+          borderColor: color,
+          transform: [{ rotate: "45deg" }],
+        }}
+      />
+    </View>
+  );
+}
+
 export default function App() {
   const [fontsLoaded] = useFonts({
     "Caveat-SemiBold": require("./assets/fonts/Caveat-SemiBold.ttf"),
@@ -132,8 +185,13 @@ export default function App() {
   const [history, setHistory] = useState<MobileTransferHistoryItem[]>([]);
   const [historyQuery, setHistoryQuery] = useState("");
   const [copiedHistoryId, setCopiedHistoryId] = useState<string | null>(null);
+  const [nearbyPreviousPeers, setNearbyPreviousPeers] = useState<
+    DetectedPreviousPeer[]
+  >([]);
+  const [scanningPreviousPeers, setScanningPreviousPeers] = useState(false);
 
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [disconnectModalOpen, setDisconnectModalOpen] = useState(false);
   const [pairingPhase, setPairingPhase] = useState<PairingPhase>({
     kind: "idle",
   });
@@ -189,6 +247,22 @@ export default function App() {
     }
   }, []);
 
+  const scanPreviousPeers = useCallback(async () => {
+    if (!isFlickNativeAvailable()) {
+      setNearbyPreviousPeers([]);
+      return;
+    }
+    setScanningPreviousPeers(true);
+    try {
+      const detected = await detectPreviouslyPairedPeers();
+      setNearbyPreviousPeers(detected);
+    } catch {
+      // Ignore transient LAN scan errors.
+    } finally {
+      setScanningPreviousPeers(false);
+    }
+  }, []);
+
   const loadPairedPeer = useCallback(async () => {
     setLoadingPeer(true);
     try {
@@ -227,10 +301,34 @@ export default function App() {
         void refreshAutoSyncPermission();
         void refreshSessionStatus();
         void refreshHistory();
+        if (!loadingPeer && !pairedPeer && isFlickNativeAvailable()) {
+          void scanPreviousPeers();
+        }
       }
     });
     return () => subscription.remove();
-  }, [refreshAutoSyncPermission, refreshSessionStatus, refreshHistory]);
+  }, [
+    loadingPeer,
+    pairedPeer,
+    refreshAutoSyncPermission,
+    refreshSessionStatus,
+    refreshHistory,
+    scanPreviousPeers,
+  ]);
+
+  useEffect(() => {
+    if (loadingPeer) {
+      return;
+    }
+    if (pairedPeer) {
+      setNearbyPreviousPeers([]);
+      return;
+    }
+    if (!isFlickNativeAvailable()) {
+      return;
+    }
+    void scanPreviousPeers();
+  }, [loadingPeer, pairedPeer, scanPreviousPeers]);
 
   useEffect(() => {
     if (!pairedPeer || !isFlickNativeAvailable()) {
@@ -536,6 +634,20 @@ export default function App() {
     }
   };
 
+  const handleForgetPreviousPeer = async (peer: DetectedPreviousPeer) => {
+    try {
+      await forgetPreviousPeer(peer.deviceId);
+      setNearbyPreviousPeers((current) =>
+        current.filter((item) => item.deviceId !== peer.deviceId),
+      );
+    } catch {
+      setFeedback({
+        tone: "error",
+        text: `Couldn't forget ${peer.deviceName}.`,
+      });
+    }
+  };
+
   const handleCopyHistoryItem = async (item: MobileTransferHistoryItem) => {
     const copyValue = item.previewText ?? item.fileName;
     if (!copyValue) return;
@@ -665,8 +777,6 @@ export default function App() {
 
   const peerEyebrow = "PAIRED PC";
 
-  const peerEyebrowStyle = styles.eyebrowSearching;
-
   const helperCopy =
     effectiveStatus === "connected" && pairedPeer
       ? `Sends your latest copied text straight to ${pairedPeer.deviceName}.`
@@ -744,7 +854,7 @@ export default function App() {
                 <View style={styles.panelSection}>
                   <View style={styles.peerHeaderRow}>
                     <View style={styles.peerHeaderCopy}>
-                      <Text style={[styles.eyebrow, peerEyebrowStyle]}>
+                      <Text style={[styles.eyebrow, styles.eyebrowSearching]}>
                         {peerEyebrow}
                       </Text>
                       <Text style={styles.peerName} numberOfLines={1}>
@@ -755,14 +865,17 @@ export default function App() {
                     {effectiveStatus !== "disconnected" && (
                       <Pressable
                         style={({ pressed }) => [
-                          styles.switchPcButton,
-                          pressed && styles.switchPcButtonPressed,
+                          styles.disconnectIconButton,
+                          pressed && styles.disconnectIconButtonPressed,
                         ]}
+                        hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Disconnect from ${pairedPeer.deviceName}`}
                         onPress={() => {
-                          void handleDisconnect();
+                          setDisconnectModalOpen(true);
                         }}
                       >
-                        <Text style={styles.switchPcLabel}>Disconnect</Text>
+                        <LogoutIcon color={DANGER_INK} size={17} />
                       </Pressable>
                     )}
                   </View>
@@ -903,14 +1016,32 @@ export default function App() {
               </>
             ) : (
               <View style={styles.emptySection}>
-                <Text
-                  style={[
-                    styles.emptyKicker,
-                    fontsLoaded && styles.emptyKickerHand,
-                  ]}
-                >
-                  quick setup
-                </Text>
+                <View style={styles.emptyHeaderRow}>
+                  <Text
+                    style={[
+                      styles.emptyKicker,
+                      fontsLoaded && styles.emptyKickerHand,
+                    ]}
+                  >
+                    quick setup
+                  </Text>
+                  {isFlickNativeAvailable() && (
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.scanAgainButton,
+                        pressed && styles.switchPcButtonPressed,
+                      ]}
+                      disabled={scanningPreviousPeers}
+                      onPress={() => {
+                        void scanPreviousPeers();
+                      }}
+                    >
+                      <Text style={styles.scanAgainLabel}>
+                        {scanningPreviousPeers ? "Scanning…" : "Scan again"}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
                 <Text style={styles.emptyTitle}>Connect your Windows PC</Text>
                 <Text style={styles.emptySubtitle}>
                   Open Flick on your PC and scan the QR code to share copied
@@ -956,6 +1087,78 @@ export default function App() {
               </View>
             )}
           </View>
+
+          {/* Previously Paired PCs Detected on Wi-Fi (Never Auto-Pairs) */}
+          {!loadingPeer && !pairedPeer && nearbyPreviousPeers.length > 0 && (
+            <View style={styles.nearbyCard}>
+              <View style={styles.nearbyCardHeader}>
+                <Text style={styles.historyEyebrow}>AVAILABLE ON WI-FI</Text>
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.scanAgainButton,
+                    pressed && styles.switchPcButtonPressed,
+                  ]}
+                  disabled={scanningPreviousPeers}
+                  onPress={() => {
+                    void scanPreviousPeers();
+                  }}
+                >
+                  <Text style={styles.scanAgainLabel}>
+                    {scanningPreviousPeers ? "Scanning…" : "Scan again"}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {nearbyPreviousPeers.map((peer, idx) => (
+                <View
+                  key={peer.deviceId}
+                  style={[
+                    styles.nearbyPeerRow,
+                    idx > 0 && styles.nearbyPeerRowBorder,
+                  ]}
+                >
+                  <View style={styles.nearbyPeerInfo}>
+                    <View style={styles.nearbyBadge}>
+                      <View style={styles.nearbyBadgeDot} />
+                      <Text style={styles.nearbyBadgeText}>
+                        Available on Wi-Fi · Previously paired
+                      </Text>
+                    </View>
+                    <Text style={styles.nearbyPeerName} numberOfLines={1}>
+                      {peer.deviceName}
+                    </Text>
+                    <Text style={styles.nearbyPeerIp} numberOfLines={1}>
+                      {peer.ip}
+                    </Text>
+                  </View>
+
+                  <View style={styles.nearbyPeerActions}>
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.enableButton,
+                        pressed && styles.primaryButtonPressed,
+                      ]}
+                      onPress={handleOpenScanner}
+                    >
+                      <Text style={styles.enableButtonLabel}>Pair via QR</Text>
+                    </Pressable>
+
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.forgetPreviousButton,
+                        pressed && styles.switchPcButtonPressed,
+                      ]}
+                      onPress={() => {
+                        void handleForgetPreviousPeer(peer);
+                      }}
+                    >
+                      <Text style={styles.forgetPreviousLabel}>Forget</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ))}
+            </View>
+          )}
 
           {/* Recent Transfer History */}
           {(pairedPeer || history.length > 0) && (
@@ -1101,6 +1304,58 @@ export default function App() {
         </View>
       </ScrollView>
 
+      {/* Disconnect Confirmation Modal */}
+      <Modal
+        visible={disconnectModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDisconnectModalOpen(false)}
+      >
+        <Pressable
+          style={styles.confirmBackdrop}
+          onPress={() => setDisconnectModalOpen(false)}
+        >
+          <Pressable
+            style={styles.confirmCard}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.confirmIconBadge}>
+              <LogoutIcon color={DANGER_INK} size={20} />
+            </View>
+            <Text style={styles.confirmTitle}>
+              Disconnect from {pairedPeer?.deviceName ?? "PC"}?
+            </Text>
+            <Text style={styles.confirmBody}>
+              Clipboard and file sync will stop until you tap Reconnect. Your
+              pairing stays saved.
+            </Text>
+            <View style={styles.confirmActions}>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.confirmCancelButton,
+                  pressed && styles.confirmCancelButtonPressed,
+                ]}
+                onPress={() => setDisconnectModalOpen(false)}
+              >
+                <Text style={styles.confirmCancelLabel}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.confirmDangerButton,
+                  pressed && styles.confirmDangerButtonPressed,
+                ]}
+                onPress={() => {
+                  setDisconnectModalOpen(false);
+                  void handleDisconnect();
+                }}
+              >
+                <Text style={styles.confirmDangerLabel}>Disconnect</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
       {/* Full-Screen QR Scanner Modal */}
       <Modal
         visible={scannerOpen}
@@ -1196,9 +1451,9 @@ const styles = StyleSheet.create({
   },
   heroBand: {
     backgroundColor: VIOLET,
-    paddingHorizontal: 20,
-    paddingTop: Platform.OS === "android" ? 16 : 10,
-    paddingBottom: 28,
+    paddingHorizontal: 18,
+    paddingTop: Platform.OS === "android" ? 12 : 8,
+    paddingBottom: 20,
     borderBottomWidth: 1,
     borderBottomColor: VIOLET_DEEP,
   },
@@ -1211,12 +1466,12 @@ const styles = StyleSheet.create({
   brandRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 8,
     flexShrink: 1,
   },
   brandMark: {
-    width: 32,
-    height: 32,
+    width: 30,
+    height: 30,
     borderRadius: 6,
     backgroundColor: "rgba(255, 255, 255, 0.16)",
     borderWidth: 1,
@@ -1225,66 +1480,38 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   brandMarkIcon: {
-    fontSize: 15,
+    fontSize: 14,
     color: "#FFFFFF",
   },
   brandName: {
-    fontSize: 18,
+    fontSize: 17,
     fontWeight: "800",
     color: "#FFFFFF",
     letterSpacing: -0.3,
-  },
-  heroBadge: {
-    flexShrink: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
-    backgroundColor: "rgba(20, 20, 22, 0.22)",
-    borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.24)",
   },
   heroBadgeText: {
     fontSize: 12,
     fontWeight: "600",
     color: "#FFFFFF",
   },
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-  },
-  statusDotConnected: {
-    backgroundColor: EMERALD_DOT,
-  },
-  statusDotSearching: {
-    backgroundColor: "#C4B5FD",
-  },
-  statusDotPaused: {
-    backgroundColor: AMBER_DOT,
-  },
-  statusDotNeutral: {
-    backgroundColor: STONE_DOT,
-  },
   heroHeadlineWrap: {
-    marginTop: 22,
-    gap: 6,
+    marginTop: 14,
+    gap: 4,
   },
   heroHeadline: {
-    fontSize: 28,
+    fontSize: 24,
     fontWeight: "700",
-    lineHeight: 34,
+    lineHeight: 28,
     color: "#FFFFFF",
-    transform: [{ rotate: "-1.5deg" }],
+    transform: [{ rotate: "-1deg" }],
   },
   heroHeadlineHand: {
     fontFamily: "Caveat-Bold",
     fontWeight: "normal",
-    fontSize: 38,
-    lineHeight: 42,
-    letterSpacing: 0.2,
+    fontSize: 30,
+    lineHeight: 34,
+    letterSpacing: 0.1,
+    includeFontPadding: false,
   },
   heroSubline: {
     fontSize: 12,
@@ -1295,10 +1522,10 @@ const styles = StyleSheet.create({
   body: {
     flex: 1,
     backgroundColor: PAPER,
-    paddingHorizontal: 20,
-    paddingTop: 20,
-    paddingBottom: 32,
-    gap: 16,
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 28,
+    gap: 12,
   },
   noticeBar: {
     backgroundColor: VIOLET_SOFT,
@@ -1306,7 +1533,7 @@ const styles = StyleSheet.create({
     borderColor: "#DDD6FE",
     borderRadius: 8,
     paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingVertical: 10,
     gap: 2,
   },
   noticeTitle: {
@@ -1327,16 +1554,16 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   panelSection: {
-    padding: 20,
-    gap: 18,
+    padding: 16,
+    gap: 14,
   },
   loadingState: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 10,
-    paddingVertical: 32,
-    paddingHorizontal: 20,
+    paddingVertical: 28,
+    paddingHorizontal: 16,
   },
   loadingText: {
     fontSize: 14,
@@ -1351,66 +1578,21 @@ const styles = StyleSheet.create({
   },
   peerHeaderCopy: {
     flex: 1,
-    gap: 3,
+    gap: 2,
   },
   eyebrow: {
     fontSize: 11,
     fontWeight: "700",
     letterSpacing: 1,
   },
-  eyebrowConnected: {
-    color: EMERALD_INK,
-  },
   eyebrowSearching: {
     color: VIOLET_DEEP,
   },
-  eyebrowPaused: {
-    color: AMBER_INK,
-  },
   peerName: {
-    fontSize: 26,
+    fontSize: 24,
     fontWeight: "800",
     color: INK,
     letterSpacing: -0.5,
-  },
-  inlineStatusBadge: {
-    flexShrink: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: HAIRLINE,
-    backgroundColor: STONE_SOFT,
-    marginTop: 2,
-  },
-  inlineStatusConnected: {
-    backgroundColor: EMERALD_SOFT,
-    borderColor: EMERALD_BORDER,
-  },
-  inlineStatusSearching: {
-    backgroundColor: VIOLET_SOFT,
-    borderColor: "#DDD6FE",
-  },
-  inlineStatusPaused: {
-    backgroundColor: AMBER_SOFT,
-    borderColor: AMBER_BORDER,
-  },
-  inlineStatusText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: INK_MUTED,
-  },
-  inlineStatusTextConnected: {
-    color: EMERALD_INK,
-  },
-  inlineStatusTextSearching: {
-    color: VIOLET_DEEP,
-  },
-  inlineStatusTextPaused: {
-    color: AMBER_INK,
   },
   actionBlock: {
     gap: 8,
@@ -1486,8 +1668,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 12,
-    paddingHorizontal: 20,
-    paddingVertical: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
   },
   syncCopy: {
     flex: 1,
@@ -1508,8 +1690,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 12,
-    paddingHorizontal: 20,
-    paddingVertical: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
   },
   bgSyncTitleRow: {
     flexDirection: "row",
@@ -1562,31 +1744,130 @@ const styles = StyleSheet.create({
     color: INK,
   },
   emptySection: {
-    padding: 22,
-    gap: 10,
+    padding: 18,
+    gap: 8,
+  },
+  emptyHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
   },
   emptyKicker: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: "700",
     color: VIOLET,
   },
   emptyKickerHand: {
     fontFamily: "Caveat-SemiBold",
     fontWeight: "normal",
-    fontSize: 24,
-    lineHeight: 26,
+    fontSize: 22,
+    lineHeight: 24,
+    includeFontPadding: false,
+  },
+  scanAgainButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    backgroundColor: PAPER,
+  },
+  scanAgainLabel: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: INK_MUTED,
   },
   emptyTitle: {
-    fontSize: 22,
+    fontSize: 21,
     fontWeight: "800",
     color: INK,
     letterSpacing: -0.4,
   },
   emptySubtitle: {
-    fontSize: 14,
+    fontSize: 13,
     color: INK_MUTED,
-    lineHeight: 20,
-    marginBottom: 8,
+    lineHeight: 19,
+    marginBottom: 6,
+  },
+  nearbyCard: {
+    backgroundColor: SURFACE,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    padding: 16,
+    gap: 10,
+  },
+  nearbyCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  nearbyPeerRow: {
+    gap: 10,
+    paddingTop: 2,
+  },
+  nearbyPeerRowBorder: {
+    borderTopWidth: 1,
+    borderTopColor: HAIRLINE,
+    paddingTop: 12,
+  },
+  nearbyPeerInfo: {
+    gap: 3,
+  },
+  nearbyBadge: {
+    alignSelf: "flex-start",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 4,
+    backgroundColor: EMERALD_SOFT,
+    borderWidth: 1,
+    borderColor: EMERALD_BORDER,
+    marginBottom: 2,
+  },
+  nearbyBadgeDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: EMERALD_DOT,
+  },
+  nearbyBadgeText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: EMERALD_INK,
+  },
+  nearbyPeerName: {
+    fontSize: 18,
+    fontWeight: "800",
+    color: INK,
+    letterSpacing: -0.3,
+  },
+  nearbyPeerIp: {
+    fontSize: 12,
+    fontWeight: "500",
+    color: INK_MUTED,
+  },
+  nearbyPeerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  forgetPreviousButton: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    backgroundColor: SURFACE,
+  },
+  forgetPreviousLabel: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: INK_MUTED,
   },
   fullWidthButton: {
     alignSelf: "stretch",
@@ -1889,5 +2170,103 @@ const styles = StyleSheet.create({
   },
   historyCopiedText: {
     color: EMERALD_INK,
+  },
+  disconnectIconButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: DANGER_BORDER,
+    backgroundColor: DANGER_SOFT,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  disconnectIconButtonPressed: {
+    backgroundColor: "#FEE2E2",
+    transform: [{ scale: 0.96 }],
+  },
+  confirmBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(20, 20, 22, 0.48)",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 24,
+  },
+  confirmCard: {
+    width: "100%",
+    maxWidth: 340,
+    backgroundColor: SURFACE,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    padding: 20,
+    shadowColor: "#000000",
+    shadowOpacity: 0.18,
+    shadowRadius: 20,
+    shadowOffset: { width: 0, height: 10 },
+    elevation: 10,
+  },
+  confirmIconBadge: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: DANGER_SOFT,
+    borderWidth: 1,
+    borderColor: DANGER_BORDER,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 14,
+  },
+  confirmTitle: {
+    fontSize: 17,
+    fontWeight: "700",
+    color: INK,
+    letterSpacing: -0.2,
+  },
+  confirmBody: {
+    marginTop: 6,
+    fontSize: 13,
+    lineHeight: 19,
+    color: INK_MUTED,
+  },
+  confirmActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginTop: 20,
+  },
+  confirmCancelButton: {
+    flex: 1,
+    height: 42,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: HAIRLINE,
+    backgroundColor: PAPER,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmCancelButtonPressed: {
+    backgroundColor: STONE_SOFT,
+  },
+  confirmCancelLabel: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: INK,
+  },
+  confirmDangerButton: {
+    flex: 1,
+    height: 42,
+    borderRadius: 10,
+    backgroundColor: DANGER_INK,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmDangerButtonPressed: {
+    backgroundColor: "#991B1B",
+  },
+  confirmDangerLabel: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#FFFFFF",
   },
 });

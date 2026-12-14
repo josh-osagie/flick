@@ -1,5 +1,6 @@
 import { FolderOpen, Laptop, Plus, QrCode, ShieldCheck, Smartphone, Unlink } from "lucide-react";
 import type { DesktopSnapshot } from "../lib/bridge";
+import { ProximityRadar, type RadarPeer } from "./ProximityRadar";
 
 interface ConnectedDevicesCardProps {
   snapshot: DesktopSnapshot | null;
@@ -20,6 +21,18 @@ export function ConnectedDevicesCard({
   const autoStart = snapshot?.autoStart ?? false;
   const latencyMs = snapshot?.connection.latencyMs;
 
+  const radarPeers: RadarPeer[] = peer
+    ? [
+        {
+          id: peer.deviceId,
+          label: peer.deviceName,
+          latencyMs,
+          online: isConnected,
+          angleDeg: -128,
+        },
+      ]
+    : [];
+
   return (
     <aside className="flex flex-col gap-4">
       <div className="flex items-center justify-between">
@@ -30,6 +43,9 @@ export function ConnectedDevicesCard({
           {peer && isConnected ? "1 online" : "0 online"}
         </span>
       </div>
+
+      {/* Live LAN Proximity Scope */}
+      <ProximityRadar peers={radarPeers} size="compact" />
 
       {/* Paired Phone Card */}
       <div className="rounded-2xl border border-stone-200/90 bg-white p-4 shadow-[0_1px_3px_rgba(20,20,22,0.03)]">

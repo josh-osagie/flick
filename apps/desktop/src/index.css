@@ -46,3 +46,31 @@
 .violet-hero-bg {
   background: radial-gradient(circle at 50% 0%, #8b46f5 0%, #7c3aed 55%, #7331e6 100%);
 }
+
+@keyframes radar-sweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.radar-sweep-cone {
+  background: conic-gradient(
+    from 0deg,
+    rgba(167, 139, 250, 0.24) 0deg,
+    rgba(124, 58, 237, 0.08) 38deg,
+    transparent 64deg,
+    transparent 360deg
+  );
+  animation: radar-sweep 5.5s linear infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .radar-sweep-cone {
+    animation: none;
+    transform: rotate(-35deg);
+  }
+}

@@ -1,6 +1,7 @@
 const { withAppBuildGradle } = require("expo/config-plugins");
 
 const SIGNING_MARKER = "// @flick/release-signing";
+const DEBUG_SUFFIX_MARKER = "// @flick/debug-app-id-suffix";
 
 const SIGNING_HELPERS_BLOCK = `${SIGNING_MARKER}
 def flickSigningValue = { String key ->
@@ -107,6 +108,19 @@ function applyReleaseSigning(contents) {
     releaseSigningConfigRegex,
     "$1signingConfig signingConfigs.release"
   );
+
+  if (!updated.includes(DEBUG_SUFFIX_MARKER)) {
+    const debugBuildTypeRegex = /(buildTypes\s*\{[\s\S]*?debug\s*\{)/;
+    if (!debugBuildTypeRegex.test(updated)) {
+      throw new Error(
+        "[with-release-signing] Could not find `buildTypes { debug {` block in android/app/build.gradle"
+      );
+    }
+    updated = updated.replace(
+      debugBuildTypeRegex,
+      `$1\n            ${DEBUG_SUFFIX_MARKER}\n            applicationIdSuffix ".dev"`
+    );
+  }
 
   updated = `${updated.trimEnd()}\n${RELEASE_SIGNING_GUARD_BLOCK}`;
 
